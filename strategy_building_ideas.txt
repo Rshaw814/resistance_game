@@ -1,0 +1,30 @@
+Strategy development scenarios for training
+
+Search strategy
+It is known there is a priority objective and maybe even what it is and generally where it is. The specific location of where it is, is unknown. A similar idea to guards finding a missing resistance operative, the finders should make hypothesis, prioritize them, and allocate researchers, then communicate findings.
+We can develop and optimize this in a test mission where there is intel hidden in one of the houses, the operatives must search houses efficiently to find it without being detected
+Should do this with occupation forces as well
+In fact we should train with the counter example for both forces for all of these
+
+Sabotage
+Piece of equipment that needs to be destroyed. Will take several bullets or an explosive to destroy, meaning that exile will be difficult.
+
+Hostage situation
+A few hostages are being held in a room with armed guards. Operatives need to infiltrate the base quietly so the guards dont kill the hostages
+
+Assassination
+Kill a heavily guarded commander
+
+False alarm/fake intel. AI must learn to remake decisions on the fly
+
+Keeping the peace, nothing violent is happening, both sides should recognize this and maintain current state of peace
+
+-will need to develop new map generation first
+Liberate a labor camp, prisoners will riot and help you if done right
+Ambush convoy
+Smuggle weapons or items through an area
+Prisoner escapes, manhunt pursuit, escapee must make it to safety
+
+
+
+

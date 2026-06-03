@@ -1,0 +1,1660 @@
+extends Node3D
+
+const TS: float = Constants.TILE_SIZE
+
+var _mats:       Dictionary = {}
+var _roofs:      Array      = []  # [{node: MeshInstance3D, tiles: Array[Vector2i]}]
+var _intel_item: MeshInstance3D = null
+
+# Set before rendering each building cluster or terrain tile so all leaf
+# geometry functions (_make_wall_box, _make_slab_piece, _make_box) automatically
+# sit at the correct world-space elevation without parameter threading.
+var _terrain_y: float = 0.0
+
+# Single source of truth for ground elevation. Corner height field, indexed
+# [cy][cx] over (gw+1)×(gh+1) corners. Built ONCE per world in
+# _compute_corner_heights(); the visual mesh, the physics body, and every
+# object placement all read from it via _ground_y() so nothing can desync.
+var _corner_h: Array = []   # Array[Array[float]]
+
+# Above-ground structures whose footprint flattens the terrain into a level pad
+# (terrain is graded, then the building sits on the graded surface). Props like
+# trees and sandbags are NOT here — they conform to the natural ground instead.
+const _STRUCTURE_TERRAINS: Dictionary = {
+	"building": true, "wall": true, "armory": true, "barracks": true,
+	"prison": true, "warehouse": true, "container": true, "fence": true,
+	"watchtower": true, "silo": true, "radio_mast": true,
+}
+
+# ---- Lifecycle ---------------------------------------------------------------
+
+func _ready() -> void:
+	_build_materials()
+	GameWorld.world_generated.connect(_rebuild)
+	if not GameWorld.world.is_empty():
+		_rebuild()
+
+func _rebuild() -> void:
+	_roofs.clear()
+	_intel_item = null
+	for child in get_children():
+		child.queue_free()
+	_compute_corner_heights()   # must run first — everything else reads it
+	_make_ground()
+	_make_terrain_mesh()
+	_make_escape_zone()
+	_make_tiles()
+
+func _process(_delta: float) -> void:
+	if GameWorld.player == null:
+		return
+
+	# Hide objective item once picked up / bomb planted
+	if _intel_item != null and GameWorld.mission_state != "searching":
+		_intel_item.visible = false
+
+	if _roofs.is_empty():
+		return
+	var pt = Vector2i(GameWorld.player.x, GameWorld.player.y)
+	for r in _roofs:
+		r["node"].visible = not (pt in r["tiles"])
+
+# ---- Terrain height field (single source of truth) ---------------------------
+
+# Build the (gw+1)×(gh+1) corner height field in world metres.  Two passes:
+#   1. Each corner = average of its up-to-4 surrounding tile heights (smoothing).
+#   2. Pad pass — any corner touching a structure tile is lowered to the lowest
+#      structure-tile height around it, grading a flat pad the building sits on.
+func _compute_corner_heights() -> void:
+	_corner_h = []
+	var world = GameWorld.world
+	if world.is_empty():
+		return
+	var gw: int = GameWorld.width
+	var gh: int = GameWorld.height
+
+	# Pass 1 — smoothed corner heights
+	for cy in range(gh + 1):
+		var row: Array = []
+		for cx in range(gw + 1):
+			var s: float = 0.0
+			var n: int   = 0
+			for dy in range(-1, 1):
+				for dx in range(-1, 1):
+					var tx: int = cx + dx; var ty: int = cy + dy
+					if tx >= 0 and tx < gw and ty >= 0 and ty < gh:
+						var t := world[ty][tx] as Tile
+						if t != null:
+							s += t.height * Constants.HILL_SCALE; n += 1
+			row.append(s / float(maxi(n, 1)))
+		_corner_h.append(row)
+
+	# Pass 2 — flatten each connected structure footprint to ONE uniform pad
+	# (the cluster maximum, so buildings perch on a platform rather than dig in).
+	# Where a corner borders two clusters, take the LOWER pad so neither cluster
+	# gets terrain poking above its floor.
+	var pad_of := _compute_structure_pads(world, gw, gh)
+	for cy in range(gh + 1):
+		for cx in range(gw + 1):
+			var pad: float = INF
+			for dy in range(-1, 1):
+				for dx in range(-1, 1):
+					var tx: int = cx + dx; var ty: int = cy + dy
+					if tx >= 0 and tx < gw and ty >= 0 and ty < gh:
+						var p: float = (pad_of[ty] as Array)[tx]
+						if p > -INF:
+							pad = minf(pad, p)
+			if pad < INF:
+				(_corner_h[cy] as Array)[cx] = pad
+
+
+# Per-tile pad height: every tile in a connected run of structure tiles shares
+# the run's MAXIMUM ground height, so the footprint grades UP to one level and
+# the building perches on a flat platform at or above grade (foundation/retaining
+# wall on the downhill side) — never dug into the hill.
+# Non-structure tiles get -INF (no pad).
+func _compute_structure_pads(world: Array, gw: int, gh: int) -> Array:
+	var pad_of: Array = []
+	var visited: Array = []
+	for y in range(gh):
+		var prow: Array = []; var vrow: Array = []
+		for x in range(gw):
+			prow.append(-INF); vrow.append(false)
+		pad_of.append(prow); visited.append(vrow)
+
+	for y in range(gh):
+		for x in range(gw):
+			if visited[y][x]:
+				continue
+			var t := world[y][x] as Tile
+			if t == null or not _STRUCTURE_TERRAINS.has(t.terrain):
+				continue
+			# Flood-fill this connected structure region (4-connectivity).
+			var stack: Array = [Vector2i(x, y)]
+			var cells: Array = []
+			var max_h: float = -INF
+			while not stack.is_empty():
+				var p := stack.pop_back() as Vector2i
+				if p.x < 0 or p.x >= gw or p.y < 0 or p.y >= gh:
+					continue
+				if visited[p.y][p.x]:
+					continue
+				var ct := world[p.y][p.x] as Tile
+				if ct == null or not _STRUCTURE_TERRAINS.has(ct.terrain):
+					continue
+				visited[p.y][p.x] = true
+				cells.append(p)
+				max_h = maxf(max_h, ct.height * Constants.HILL_SCALE)
+				stack.append(Vector2i(p.x + 1, p.y))
+				stack.append(Vector2i(p.x - 1, p.y))
+				stack.append(Vector2i(p.x, p.y + 1))
+				stack.append(Vector2i(p.x, p.y - 1))
+			for c_obj in cells:
+				var c := c_obj as Vector2i
+				(pad_of[c.y] as Array)[c.x] = max_h
+	return pad_of
+
+
+# Ground surface height (metres) at the CENTRE of tile (tx, ty) — the average of
+# its four corner heights, exactly matching the rendered mesh surface there.
+func _ground_y(tx: int, ty: int) -> float:
+	if _corner_h.is_empty():
+		var t := _tile_at(tx, ty)
+		return (t.height * Constants.HILL_SCALE) if t != null else 0.0
+	tx = clampi(tx, 0, GameWorld.width  - 1)
+	ty = clampi(ty, 0, GameWorld.height - 1)
+	var h00: float = (_corner_h[ty]     as Array)[tx]
+	var h10: float = (_corner_h[ty]     as Array)[tx + 1]
+	var h01: float = (_corner_h[ty + 1] as Array)[tx]
+	var h11: float = (_corner_h[ty + 1] as Array)[tx + 1]
+	return (h00 + h10 + h01 + h11) * 0.25
+
+
+# ---- Ground ------------------------------------------------------------------
+
+func _make_ground() -> void:
+	var gw: int  = GameWorld.width
+	var gh: int  = GameWorld.height
+	var world    = GameWorld.world
+
+	# HeightMapShape3D built from the SAME corner field as the visual mesh, so
+	# the collision surface is identical to what's rendered (no sink-through).
+	if not _corner_h.is_empty():
+		var cw: int = gw + 1   # corner columns
+		var cd: int = gh + 1   # corner rows
+		var shape      := HeightMapShape3D.new()
+		shape.map_width = cw
+		shape.map_depth = cd
+		var data := PackedFloat32Array()
+		data.resize(cw * cd)
+		for cy in range(cd):
+			for cx in range(cw):
+				data[cy * cw + cx] = (_corner_h[cy] as Array)[cx]
+		shape.map_data = data
+
+		var body   := StaticBody3D.new()
+		var cshape := CollisionShape3D.new()
+		cshape.shape = shape
+		body.add_child(cshape)
+		# HeightMapShape spans (cw-1)=gw units in X; scale to TS so 1 unit = 1 tile.
+		body.scale    = Vector3(TS, 1.0, TS)
+		# Centred at origin → shift so corner (0,0) lands at world (0,0).
+		body.position = Vector3(float(gw) * TS * 0.5, 0.0, float(gh) * TS * 0.5)
+		body.add_to_group("nav_source")
+		add_child(body)
+	else:
+		# Fallback flat slab when world data isn't ready yet.
+		var body   := StaticBody3D.new()
+		var cshape := CollisionShape3D.new()
+		var box    := BoxShape3D.new()
+		box.size     = Vector3(float(gw) * TS, 0.2, float(gh) * TS)
+		cshape.shape = box
+		body.add_child(cshape)
+		body.position = Vector3(float(gw) * TS * 0.5, -0.1, float(gh) * TS * 0.5)
+		body.add_to_group("nav_source")
+		add_child(body)
+
+# ---- Smooth terrain mesh -----------------------------------------------------
+# One vertex per tile CORNER, height averaged from surrounding tiles, color
+# blended from surrounding terrain types.  Smooth normals computed via gradient.
+# Replaces the old per-tile PlaneMesh approach — one draw call, no stepping.
+
+# Above-ground structures — the terrain mesh shows the earth UNDER them, not
+# their own colour.  Maps each to the ground type it sits on.
+const _GROUND_UNDER: Dictionary = {
+	"building":   "open",     "wall":       "open",
+	"armory":     "concrete", "barracks":   "open",
+	"prison":     "open",     "warehouse":  "concrete",
+	"container":  "concrete", "fence":      "concrete",
+	"watchtower": "open",     "silo":       "dirt",
+	"radio_mast": "open",     "sandbag":    "open",
+	"rubble":     "open",     "forest":     "open",
+}
+
+func _ground_color(terrain: String) -> Color:
+	var ground: String = _GROUND_UNDER.get(terrain, terrain)
+	var mat := _mats.get(ground, _mats["open"]) as StandardMaterial3D
+	return mat.albedo_color
+
+
+func _make_terrain_mesh() -> void:
+	var world = GameWorld.world
+	if world.is_empty() or _corner_h.is_empty():
+		return
+	var gw: int = GameWorld.width
+	var gh: int = GameWorld.height
+
+	# Reuse the shared corner field (already pad-flattened under structures).
+	var ch_arr: Array = _corner_h
+	var min_h: float =  INF
+	var max_h: float = -INF
+	for cy in range(gh + 1):
+		for cx in range(gw + 1):
+			var chy: float = (ch_arr[cy] as Array)[cx]
+			min_h = minf(min_h, chy)
+			max_h = maxf(max_h, chy)
+	var h_range: float = maxf(max_h - min_h, 0.001)
+
+	var num_verts: int = (gw + 1) * (gh + 1)
+	var verts   := PackedVector3Array(); verts.resize(num_verts)
+	var col_arr := PackedColorArray();   col_arr.resize(num_verts)
+	var norms   := PackedVector3Array(); norms.resize(num_verts)
+	var idx_arr := PackedInt32Array();   idx_arr.resize(gw * gh * 6)
+
+	# Vertex positions and colours
+	for cy in range(gh + 1):
+		for cx in range(gw + 1):
+			var vi: int   = cy * (gw + 1) + cx
+			var chy: float = float((ch_arr[cy] as Array)[cx])
+			verts[vi]     = Vector3(float(cx) * TS, chy, float(cy) * TS)
+
+			# Blend GROUND colour from up-to-4 surrounding tiles.  Above-ground
+			# structures (buildings, walls, etc.) contribute their underlying
+			# earth colour, never the structure colour — buildings sit ON the
+			# ground, the ground beneath them is still soil/road/concrete.
+			var r: float = 0.0; var g: float = 0.0; var b: float = 0.0
+			var cnt: int = 0
+			for dy in range(-1, 1):
+				for dx in range(-1, 1):
+					var tx: int = cx + dx; var ty: int = cy + dy
+					if tx >= 0 and tx < gw and ty >= 0 and ty < gh:
+						var c: Color = _ground_color((world[ty][tx] as Tile).terrain)
+						r += c.r; g += c.g; b += c.b; cnt += 1
+			var fc: float = 1.0 / float(maxi(cnt, 1))
+
+			# Height tint — darken low ground, lighten high ground for depth.
+			var h_norm: float = (chy - min_h) / h_range          # 0..1
+			var tint:   float = lerpf(0.82, 1.18, h_norm)
+			col_arr[vi] = Color(r * fc * tint, g * fc * tint, b * fc * tint)
+
+			# Smooth normal from height gradient (fast, no triangle accumulation needed)
+			var hl: float = float((ch_arr[cy] as Array)[maxi(cx - 1, 0)])
+			var hr: float = float((ch_arr[cy] as Array)[mini(cx + 1, gw)])
+			var hd: float = float((ch_arr[maxi(cy - 1, 0)] as Array)[cx])
+			var hu: float = float((ch_arr[mini(cy + 1, gh)] as Array)[cx])
+			norms[vi] = Vector3(-(hr - hl) / (2.0 * TS),
+								1.0,
+								-(hu - hd) / (2.0 * TS)).normalized()
+
+	# Two triangles per tile
+	var ii: int = 0
+	for ty in range(gh):
+		for tx in range(gw):
+			var i00: int = ty * (gw + 1) + tx
+			var i10: int = i00 + 1
+			var i01: int = i00 + (gw + 1)
+			var i11: int = i01 + 1
+			idx_arr[ii]   = i00; idx_arr[ii+1] = i10; idx_arr[ii+2] = i01
+			idx_arr[ii+3] = i10; idx_arr[ii+4] = i11; idx_arr[ii+5] = i01
+			ii += 6
+
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_COLOR]  = col_arr
+	arrays[Mesh.ARRAY_NORMAL] = norms
+	arrays[Mesh.ARRAY_INDEX]  = idx_arr
+
+	var amesh := ArrayMesh.new()
+	amesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+
+	var mat := StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.roughness = 0.88
+	amesh.surface_set_material(0, mat)
+
+	var mi := MeshInstance3D.new()
+	mi.mesh = amesh
+	add_child(mi)
+
+
+# ---- Tiles -------------------------------------------------------------------
+
+func _make_tiles() -> void:
+	var visited: Dictionary = {}
+	for row in GameWorld.world:
+		for tile_obj in row:
+			var tile = tile_obj as Tile
+			if tile.terrain == "building":
+				var k = _key(tile.x, tile.y)
+				if not visited.has(k):
+					var cl = _find_cluster(tile.x, tile.y, visited)
+					_terrain_y = _cluster_base_y(cl.tx, cl.ty, cl.w, cl.h)
+					if cl.w >= 4 and cl.h >= 4:
+						_make_command_building(cl.tx, cl.ty, cl.w, cl.h)
+					else:
+						_make_house(cl.tx, cl.ty, cl.w, cl.h)
+					_terrain_y = 0.0
+			elif tile.terrain in ["armory", "barracks", "prison", "warehouse"]:
+				var k = _key(tile.x, tile.y)
+				if not visited.has(k):
+					var cl = _find_cluster_typed(tile.x, tile.y, tile.terrain, visited)
+					_terrain_y = _cluster_base_y(cl.tx, cl.ty, cl.w, cl.h)
+					match tile.terrain:
+						"armory":    _make_armory(cl.tx, cl.ty, cl.w, cl.h)
+						"barracks":  _make_barracks(cl.tx, cl.ty, cl.w, cl.h)
+						"prison":    _make_prison(cl.tx, cl.ty, cl.w, cl.h)
+						"warehouse": _make_warehouse(cl.tx, cl.ty, cl.w, cl.h)
+					_terrain_y = 0.0
+			else:
+				_make_terrain_tile(tile)
+
+## Building floor elevation — the MAXIMUM graded ground height across the
+## footprint.  The corner field was flattened to the cluster's platform level, so
+## taking the max keeps the floor at or above all ground beneath it (never sunk
+## below grade); for a clean single cluster every footprint tile equals the pad.
+func _cluster_base_y(tx: int, ty: int, w: int, h: int) -> float:
+	var max_y: float = -INF
+	for dy in range(h):
+		for dx in range(w):
+			max_y = maxf(max_y, _ground_y(tx + dx, ty + dy))
+	return max_y if max_y > -INF else 0.0
+
+
+func _make_terrain_tile(tile: Tile) -> void:
+	_terrain_y = _ground_y(tile.x, tile.y)
+	var cx = tile.x * TS + TS * 0.5
+	var cz = tile.y * TS + TS * 0.5
+	match tile.terrain:
+		"wall":       _make_box(cx, cz, TS - 0.08, 4.0,  TS - 0.08, _mats["wall"],   true)
+		"rubble":     _make_box(cx, cz, TS * 0.65, 0.45, TS * 0.65, _mats["rubble"], false)
+		"forest":     _make_trees(tile.x, tile.y, cx, cz)
+		"sandbag":    _make_sandbag_barrier(cx, cz)
+		# Fence: thin, waist-high barrier — blocks movement, minimal sight block.
+		"fence":      _make_box(cx, cz, TS - 0.10, 1.4,  TS * 0.18, _mats["fence"], false)
+		# Watchtower: tall structure base — impassable, high cover, full sight block.
+		"watchtower": _make_box(cx, cz, TS * 0.7,  6.0,  TS * 0.7,  _mats["watchtower"], true)
+		# Container: per-tile steel box, colour varied per instance for a real yard.
+		"container":  _make_container(cx, cz, tile.x, tile.y)
+		# (warehouse is rendered as an enterable cluster building, not a per-tile box)
+		# Radio mast: lattice tower with crossarms and blinking beacon.
+		"radio_mast": _make_radio_mast(cx, cz)
+		# Grain silo: tall narrow cylinder with dome cap.
+		"silo":       _make_silo(cx, cz)
+	_terrain_y = 0.0
+
+# ---- Cluster detection -------------------------------------------------------
+
+func _find_cluster(tx: int, ty: int, visited: Dictionary) -> Dictionary:
+	var w = 0
+	while tx + w < GameWorld.width and w < 5:
+		var t = _tile_at(tx + w, ty)
+		if t == null or t.terrain != "building" or visited.has(_key(tx + w, ty)):
+			break
+		w += 1
+	w = maxi(w, 1)
+
+	var h = 1
+	while ty + h < GameWorld.height and h < 5:
+		var row_ok = true
+		for xi in range(w):
+			var t = _tile_at(tx + xi, ty + h)
+			if t == null or t.terrain != "building" or visited.has(_key(tx + xi, ty + h)):
+				row_ok = false
+				break
+		if not row_ok:
+			break
+		h += 1
+
+	for yi in range(h):
+		for xi in range(w):
+			visited[_key(tx + xi, ty + yi)] = true
+	return {"tx": tx, "ty": ty, "w": w, "h": h}
+
+# ---- House -------------------------------------------------------------------
+
+func _make_house(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.28
+	var wh  = 2.5 + (w + h - 2) * 0.25
+	var dw  = 1.6
+	var dh  = 2.1
+	var mat = _mats["building"]
+	var door = _pick_door_dir(tx, ty, w, h)
+	var stories: int = (_tile_at(tx, ty).stories if _tile_at(tx, ty) != null else 1)
+
+	_wall_with_windows(cx,                 cz - hd + wt * 0.5, 0.0, wh, wt, bw, true,  door == 0, dw, dh, mat)
+	_wall_with_windows(cx,                 cz + hd - wt * 0.5, 0.0, wh, wt, bw, true,  door == 2, dw, dh, mat)
+	_wall_with_windows(cx + hw - wt * 0.5, cz,                 0.0, wh, wt, bd, false, door == 1, dw, dh, mat)
+	_wall_with_windows(cx - hw + wt * 0.5, cz,                 0.0, wh, wt, bd, false, door == 3, dw, dh, mat)
+
+	# Interior floor
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["house_interior"]
+	fi.mesh        = fmesh
+	fi.position    = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	var tile_set: Array = []
+	for yi in range(h):
+		for xi in range(w):
+			tile_set.append(Vector2i(tx + xi, ty + yi))
+
+	if stories >= 2:
+		var mat2: StandardMaterial3D = _mats["building"]
+		var floor2_y: float = wh + 0.14
+		# Staircase — near east wall, or near west wall if east has the door
+		var s_rise:     float = floor2_y - 0.14 * cos(deg_to_rad(40.0))
+		var s_run:      float = s_rise / tan(deg_to_rad(40.0))
+		var s_width:    float = 1.2
+		var s_x: float = cx + hw - wt - s_width * 0.5 - 0.10
+		if door == 1:   # east door → shift stair to west wall
+			s_x = cx - hw + wt + s_width * 0.5 + 0.10
+		var s_z_bottom: float = cz + hd * 0.35
+		var s_z_top:    float = s_z_bottom - s_run
+		_make_staircase(Vector3(s_x, _terrain_y, s_z_bottom), s_rise, s_run, s_width, 0.0)
+		# North edge sits 0.10 m past the stair top (minimal drop onto floor).
+		# South edge at s_z_top+3.0 clears the player's head (1.76 m capsule)
+		# before the slab closes in — head first reaches slab-bottom at ~s_z_top+2.56.
+		var hole: Dictionary = {
+			"cx": s_x,
+			"cz": s_z_top + 1.45,   # centre = (−0.10 + 3.00) / 2 + s_z_top
+			"w":  s_width + 0.80,    # 2.0 m — well clear of 0.76 m capsule
+			"d":  3.1                # north edge s_z_top−0.10, south edge s_z_top+3.00
+		}
+		_make_upper_story(cx, cz, bw, bd, floor2_y, 2.2, wt, mat2, false, [], hole)
+		_place_interior_lights(cx, cz, bw, bd, floor2_y + 2.2 - 0.40, 0.9, Color(1.0, 0.85, 0.65))
+		# First-floor roof hidden when player is inside ground floor
+		var ri    = MeshInstance3D.new()
+		var rmesh = BoxMesh.new()
+		rmesh.size     = Vector3(bw + 0.04, 0.12, bd + 0.04)
+		rmesh.material = _mats["house_roof"]
+		ri.mesh     = rmesh
+		ri.position = Vector3(cx, wh + 0.06 + _terrain_y, cz)
+		add_child(ri)
+		_roofs.append({"node": ri, "tiles": tile_set})
+	else:
+		# Single-story: roof hidden when player is inside
+		var ri    = MeshInstance3D.new()
+		var rmesh = BoxMesh.new()
+		rmesh.size     = Vector3(bw + 0.04, 0.12, bd + 0.04)
+		rmesh.material = _mats["house_roof"]
+		ri.mesh        = rmesh
+		ri.position    = Vector3(cx, wh + 0.06 + _terrain_y, cz)
+		add_child(ri)
+		_roofs.append({"node": ri, "tiles": tile_set})
+
+	_place_furniture(cx, cz, bw, bd, wt, tx, ty, w, h)
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.40, 1.1, Color(1.0, 0.85, 0.65))
+
+# ---- Door direction ----------------------------------------------------------
+
+func _pick_door_dir(tx: int, ty: int, w: int, h: int) -> int:
+	var walkable = {"open": true, "road": true, "alley": true, "market": true,
+		"concrete": true, "dirt": true, "field": true}
+	var open_dirs: Array = []
+
+	if ty > 0:
+		for xi in range(w):
+			var t = _tile_at(tx + xi, ty - 1)
+			if t != null and walkable.has(t.terrain):
+				open_dirs.append(0); break
+	if ty + h < GameWorld.height:
+		for xi in range(w):
+			var t = _tile_at(tx + xi, ty + h)
+			if t != null and walkable.has(t.terrain):
+				open_dirs.append(2); break
+	if tx + w < GameWorld.width:
+		for yi in range(h):
+			var t = _tile_at(tx + w, ty + yi)
+			if t != null and walkable.has(t.terrain):
+				open_dirs.append(1); break
+	if tx > 0:
+		for yi in range(h):
+			var t = _tile_at(tx - 1, ty + yi)
+			if t != null and walkable.has(t.terrain):
+				open_dirs.append(3); break
+
+	var sv = (tx * 1619 + ty * 31337) & 0x7FFFFFFF
+	return open_dirs[sv % open_dirs.size()] if not open_dirs.is_empty() else sv % 4
+
+# ---- Wall helpers ------------------------------------------------------------
+
+func _house_wall(wx: float, wz: float, wh: float, wt: float,
+		wall_len: float, along_x: bool, has_door: bool,
+		dw: float, dh: float, mat: StandardMaterial3D) -> void:
+	if not has_door:
+		if along_x:
+			_make_wall_box(wx, wh * 0.5, wz, wall_len, wh, wt, mat)
+		else:
+			_make_wall_box(wx, wh * 0.5, wz, wt, wh, wall_len, mat)
+		return
+
+	var side = (wall_len - dw) * 0.5
+	var lin  = wh - dh
+	if along_x:
+		_make_wall_box(wx - side * 0.5 - dw * 0.5, wh * 0.5,    wz, side, wh,  wt, mat)
+		_make_wall_box(wx + side * 0.5 + dw * 0.5, wh * 0.5,    wz, side, wh,  wt, mat)
+		if lin > 0.01: _make_wall_box(wx, dh + lin * 0.5, wz, dw, lin, wt, mat)
+	else:
+		_make_wall_box(wx, wh * 0.5, wz - side * 0.5 - dw * 0.5, wt, wh,  side, mat)
+		_make_wall_box(wx, wh * 0.5, wz + side * 0.5 + dw * 0.5, wt, wh,  side, mat)
+		if lin > 0.01: _make_wall_box(wx, dh + lin * 0.5, wz, wt, lin, dw, mat)
+
+# ---- Wall with real window openings -----------------------------------------
+# Replaces the _house_wall + _add_windows pair.
+# base_y   : bottom Y of the wall (0 for ground floor, floor_y for upper stories).
+# height   : total wall height.
+# sill_off : window sill height above base_y (default 0.80 m — eye-level visible).
+
+func _wall_with_windows(wx: float, wz: float, base_y: float, height: float,
+		wt: float, wall_len: float, along_x: bool, has_door: bool,
+		dw: float, dh: float, mat: StandardMaterial3D,
+		sill_off: float = 0.80) -> void:
+
+	if has_door:
+		var side: float = (wall_len - dw) * 0.5
+		var lin:  float = height - dh
+		if along_x:
+			_make_wall_box(wx - side * 0.5 - dw * 0.5, base_y + height * 0.5,   wz, side, height, wt, mat)
+			_make_wall_box(wx + side * 0.5 + dw * 0.5, base_y + height * 0.5,   wz, side, height, wt, mat)
+			if lin > 0.01: _make_wall_box(wx, base_y + dh + lin * 0.5, wz, dw, lin, wt, mat)
+		else:
+			_make_wall_box(wx, base_y + height * 0.5, wz - side * 0.5 - dw * 0.5, wt, height, side, mat)
+			_make_wall_box(wx, base_y + height * 0.5, wz + side * 0.5 + dw * 0.5, wt, height, side, mat)
+			if lin > 0.01: _make_wall_box(wx, base_y + dh + lin * 0.5, wz, wt, lin, dw, mat)
+		return
+
+	var win_w:    float = 0.90
+	var win_h:    float = 0.70
+	var win_sill: float = base_y + sill_off
+	var win_top:  float = win_sill + win_h
+	var count:    int   = maxi(1, int(wall_len / 3.5))
+	var spacing:  float = wall_len / (count + 1)
+
+	# Full-height columns in the gaps between / around window openings
+	var cursor: float = -wall_len * 0.5
+	for i in range(count):
+		var off: float = -wall_len * 0.5 + spacing * float(i + 1)
+		var gap: float = (off - win_w * 0.5) - cursor
+		if gap > 0.01:
+			var gc: float = cursor + gap * 0.5
+			if along_x: _make_wall_box(wx + gc, base_y + height * 0.5, wz, gap, height, wt, mat)
+			else:        _make_wall_box(wx, base_y + height * 0.5, wz + gc, wt, height, gap, mat)
+		cursor = off + win_w * 0.5
+	var last: float = wall_len * 0.5 - cursor
+	if last > 0.01:
+		var gc: float = cursor + last * 0.5
+		if along_x: _make_wall_box(wx + gc, base_y + height * 0.5, wz, last, height, wt, mat)
+		else:        _make_wall_box(wx, base_y + height * 0.5, wz + gc, wt, height, last, mat)
+
+	# Sill + lintel for each window column
+	for i in range(count):
+		var off: float = -wall_len * 0.5 + spacing * float(i + 1)
+		var sill_h: float = sill_off
+		if sill_h > 0.01:
+			if along_x: _make_wall_box(wx + off, base_y + sill_h * 0.5, wz, win_w, sill_h, wt, mat)
+			else:        _make_wall_box(wx, base_y + sill_h * 0.5, wz + off, wt, sill_h, win_w, mat)
+		var lin_h: float = (base_y + height) - win_top
+		if lin_h > 0.01:
+			var lc: float = win_top + lin_h * 0.5
+			if along_x: _make_wall_box(wx + off, lc, wz, win_w, lin_h, wt, mat)
+			else:        _make_wall_box(wx, lc, wz + off, wt, lin_h, win_w, mat)
+
+func _make_wall_box(wx: float, wy: float, wz: float,
+		sx: float, sy: float, sz: float, mat: StandardMaterial3D) -> void:
+	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
+	var cs  = CollisionShape3D.new()
+	var bsh = BoxShape3D.new()
+	bsh.size = Vector3(sx, sy, sz)
+	cs.shape = bsh
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(sx, sy, sz)
+	bm.material = mat
+	mi.mesh     = bm
+	body.add_child(mi)
+	body.position = Vector3(wx, wy + _terrain_y, wz)
+	add_child(body)
+
+func _make_slab_piece(wx: float, wz: float, sx: float, sz: float,
+		center_y: float, slab_t: float, mat: StandardMaterial3D) -> void:
+	if sx <= 0.01 or sz <= 0.01:
+		return
+	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
+	var cs  = CollisionShape3D.new()
+	var bsh = BoxShape3D.new()
+	bsh.size = Vector3(sx, slab_t, sz)
+	cs.shape = bsh
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(sx, slab_t, sz)
+	bm.material = mat
+	mi.mesh = bm
+	body.add_child(mi)
+	body.position = Vector3(wx, center_y + _terrain_y, wz)
+	add_child(body)
+
+## Shipping container — a per-tile steel box with a position-hashed colour so
+## adjacent containers in a yard differ (rust/blue/green/grey).  Impassable,
+## collidable, and a nav source so the navmesh bakes around it.
+const _CONTAINER_COLORS: Array = [
+	Color(0.55, 0.30, 0.20),   # rust red
+	Color(0.20, 0.34, 0.48),   # marine blue
+	Color(0.24, 0.42, 0.28),   # forest green
+	Color(0.46, 0.46, 0.48),   # weathered grey
+	Color(0.52, 0.42, 0.16),   # ochre
+]
+
+## Radio mast — a tall steel lattice tower with two horizontal crossarms and a
+## red warning beacon at the apex.  Visually distinct from the squat watchtower.
+## The main mast has collision; crossarms and beacon are visual-only.
+func _make_radio_mast(cx: float, cz: float) -> void:
+	var mat: StandardMaterial3D = _mats["radio_mast"]
+
+	# Main mast — 13 m tall, very thin (0.22 m square section)
+	_make_box(cx, cz, 0.22, 13.0, 0.22, mat, true)
+
+	# Upper crossarm at 11.5 m  (2.8 m span, visual only)
+	_make_wall_box(cx, 11.5, cz, 2.8, 0.14, 0.14, mat)
+
+	# Lower crossarm at 6 m  (1.6 m span, visual only)
+	_make_wall_box(cx, 6.0, cz, 1.6, 0.12, 0.12, mat)
+
+	# Red beacon at the very top — unshaded emissive so it reads at distance
+	var beacon_mat := StandardMaterial3D.new()
+	beacon_mat.albedo_color    = Color(1.0, 0.10, 0.05)
+	beacon_mat.emission_enabled = true
+	beacon_mat.emission         = Color(1.0, 0.10, 0.05)
+	beacon_mat.emission_energy_multiplier = 1.8
+	beacon_mat.shading_mode    = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var bmi := MeshInstance3D.new()
+	var bbm := BoxMesh.new()
+	bbm.size     = Vector3(0.30, 0.30, 0.30)
+	bbm.material = beacon_mat
+	bmi.mesh     = bbm
+	bmi.position = Vector3(cx, _terrain_y + 13.15, cz)
+	add_child(bmi)
+
+
+## Grain silo — a narrow, very tall corrugated-metal cylinder (represented as a
+## rounded box).  Includes a slightly wider dome cap and a footing ring.
+## Fully collidable and opaque — acts as cover from all angles.
+func _make_silo(cx: float, cz: float) -> void:
+	var mat: StandardMaterial3D = _mats["silo"]
+	var body_w: float = TS * 0.54   # narrower than a full tile
+
+	# Main body — 9 m tall
+	_make_box(cx, cz, body_w, 9.0, body_w, mat, true)
+
+	# Dome cap — slightly wider flat ring at the top
+	_make_wall_box(cx, 9.35, cz, body_w + 0.40, 0.70, body_w + 0.40, mat)
+
+	# Hatch ring just below the cap — darker band
+	_make_wall_box(cx, 8.65, cz, body_w + 0.08, 0.20, body_w + 0.08,
+		_mats.get("rooftop", mat))
+
+	# Concrete footing ring at ground level
+	_make_wall_box(cx, 0.28, cz, body_w + 0.30, 0.55, body_w + 0.30, mat)
+
+
+func _make_container(cx: float, cz: float, tx: int, ty: int) -> void:
+	var idx: int = absi((tx * 73856093) ^ (ty * 19349663)) % _CONTAINER_COLORS.size()
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = _CONTAINER_COLORS[idx]
+	mat.roughness    = 0.92
+	_make_box(cx, cz, TS - 0.10, 2.6, TS - 0.10, mat, true)
+
+func _make_box(cx: float, cz: float, sx: float, sy: float, sz: float,
+		mat: StandardMaterial3D, with_collision: bool) -> void:
+	var mesh_inst = MeshInstance3D.new()
+	var box_mesh  = BoxMesh.new()
+	box_mesh.size     = Vector3(sx, sy, sz)
+	box_mesh.material = mat
+	mesh_inst.mesh    = box_mesh
+	if with_collision:
+		var body = StaticBody3D.new()
+		var cs   = CollisionShape3D.new()
+		var box  = BoxShape3D.new()
+		box.size     = Vector3(sx, sy, sz)
+		cs.shape     = box
+		body.add_child(cs)
+		body.add_child(mesh_inst)
+		body.position = Vector3(cx, sy * 0.5 + _terrain_y, cz)
+		body.add_to_group("nav_source")
+		add_child(body)
+	else:
+		mesh_inst.position = Vector3(cx, sy * 0.5 + _terrain_y, cz)
+		add_child(mesh_inst)
+
+# ---- Furniture ---------------------------------------------------------------
+
+func _place_furniture(cx: float, cz: float, bw: float, bd: float, wt: float,
+		tx: int, ty: int, w: int, h: int) -> void:
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 73856093) ^ (ty * 19349663)
+	var iw  = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	var mg  = 0.42
+	var cnt = 2 + rng.randi_range(0, w + h - 1)
+	for i in range(cnt):
+		var rx = rng.randf_range(-iw * 0.5 + mg, iw * 0.5 - mg)
+		var rz = rng.randf_range(-id_ * 0.5 + mg, id_ * 0.5 - mg)
+		match rng.randi() % 4:
+			0, 1: _place_crate( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+			2:    _place_table( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+			3:    _place_barrel(cx + rx, cz + rz)
+
+func _place_crate(fx: float, fz: float, rot: float) -> void:
+	var s    = 0.52
+	var body = StaticBody3D.new()
+	body.position   = Vector3(fx, _terrain_y + s * 0.5, fz)
+	body.rotation.y = rot
+	var cs  = CollisionShape3D.new()
+	var bsh = BoxShape3D.new()
+	bsh.size = Vector3(s, s, s)
+	cs.shape = bsh
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(s, s, s)
+	bm.material = _mats["crate"]
+	mi.mesh     = bm
+	body.add_child(mi)
+	add_child(body)
+
+func _place_table(fx: float, fz: float, rot: float) -> void:
+	var tw = 0.9; var th = 0.72; var td = 0.5
+	var body = StaticBody3D.new()
+	body.position   = Vector3(fx, _terrain_y + th * 0.5, fz)
+	body.rotation.y = rot
+	var cs  = CollisionShape3D.new()
+	var bsh = BoxShape3D.new()
+	bsh.size = Vector3(tw, th, td)
+	cs.shape = bsh
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(tw, th, td)
+	bm.material = _mats["furniture"]
+	mi.mesh     = bm
+	body.add_child(mi)
+	add_child(body)
+
+func _place_barrel(fx: float, fz: float) -> void:
+	var r = 0.28; var bh = 0.72
+	var body = StaticBody3D.new()
+	body.position = Vector3(fx, _terrain_y + bh * 0.5, fz)
+	var cs  = CollisionShape3D.new()
+	var cap = CapsuleShape3D.new()
+	cap.radius = r; cap.height = bh
+	cs.shape = cap
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var cm = CylinderMesh.new()
+	cm.top_radius = r; cm.bottom_radius = r; cm.height = bh
+	cm.material   = _mats["barrel"]
+	mi.mesh       = cm
+	body.add_child(mi)
+	add_child(body)
+
+# ---- Trees -------------------------------------------------------------------
+
+func _make_trees(tx: int, ty: int, cx: float, cz: float) -> void:
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 73856093) ^ (ty * 19349663)
+
+	var count = 1 if rng.randf() < 0.48 else 2
+
+	for _i in range(count):
+		var ox = rng.randf_range(-TS * 0.30, TS * 0.30)
+		var oz = rng.randf_range(-TS * 0.30, TS * 0.30)
+		var sc = rng.randf_range(0.75, 1.30)
+
+		# Trunk — slight taper, dark bark colour
+		var trunk = MeshInstance3D.new()
+		var tm    = CylinderMesh.new()
+		tm.top_radius    = 0.09 * sc
+		tm.bottom_radius = 0.13 * sc
+		tm.height        = 1.2  * sc
+		tm.material      = _mats["tree_trunk"]
+		trunk.mesh       = tm
+		trunk.position   = Vector3(cx + ox, _terrain_y + 0.6 * sc, cz + oz)
+		add_child(trunk)
+
+		# Foliage sphere — sits slightly into the top of the trunk
+		var foliage = MeshInstance3D.new()
+		var fm      = SphereMesh.new()
+		fm.radius   = 0.70 * sc
+		fm.height   = 1.40 * sc
+		fm.material = _mats["foliage_light"] if rng.randf() < 0.5 else _mats["foliage_dark"]
+		foliage.mesh     = fm
+		foliage.position = Vector3(cx + ox, _terrain_y + 1.80 * sc, cz + oz)
+		add_child(foliage)
+
+# ---- Escape zone marker ------------------------------------------------------
+
+func _make_escape_zone() -> void:
+	var mat = StandardMaterial3D.new()
+	mat.albedo_color = Color(0.15, 0.85, 0.20, 0.50)
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var plane = PlaneMesh.new()
+	plane.size     = Vector2(TS * 2.2, TS * 2.2)
+	plane.material = mat
+	var mi = MeshInstance3D.new()
+	mi.mesh     = plane
+	mi.position = Vector3(2.5 * TS, _ground_y(2, 2) + 0.04, 2.5 * TS)
+	add_child(mi)
+
+# ---- Command building --------------------------------------------------------
+
+func _make_command_building(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.38
+	var wh  = 4.2
+	var dw  = 2.0
+	var dh  = 2.6
+	var mat = _mats["command_wall"]
+
+	# Ground-floor walls — doors on N and S faces
+	_wall_with_windows(cx,                 cz - hd + wt * 0.5, 0.0, wh, wt, bw, true,  true,  dw, dh, mat)
+	_wall_with_windows(cx,                 cz + hd - wt * 0.5, 0.0, wh, wt, bw, true,  true,  dw, dh, mat)
+	_wall_with_windows(cx + hw - wt * 0.5, cz,                 0.0, wh, wt, bd, false, false, dw, dh, mat)
+	_wall_with_windows(cx - hw + wt * 0.5, cz,                 0.0, wh, wt, bd, false, false, dw, dh, mat)
+
+	# Interior floor
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["command_floor"]
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	var tile_set: Array = []
+	for yi in range(h):
+		for xi in range(w):
+			tile_set.append(Vector2i(tx + xi, ty + yi))
+
+	# Ground-floor roof slab — hidden when player is inside
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.18, bd + 0.05)
+	rmesh.material = mat
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.09 + _terrain_y, cz)
+	add_child(ri)
+	_roofs.append({"node": ri, "tiles": tile_set})
+
+	# ── Staircase params: near west inner wall, running south→north ─────────
+	var floor2_y: float    = wh + 0.18
+	var stair_run: float   = 5.6
+	var stair_rise: float  = floor2_y - 0.14 * cos(atan2(floor2_y, stair_run))
+	var stair_width: float = 1.6
+	var stair_x: float     = cx - hw + wt + stair_width * 0.5 + 0.10
+	var stair_z_bottom: float = cz + hd * 0.30
+	var stair_z_top: float    = stair_z_bottom - stair_run
+
+	# ── Second story with stairwell floor opening ────────────────────────────
+	var cmd_hole: Dictionary = {
+		"cx": stair_x,
+		"cz": stair_z_top + 1.20,
+		"w":  stair_width + 1.00,
+		"d":  4.0
+	}
+	_make_upper_story(cx, cz, bw, bd, floor2_y, 3.4, wt, mat, false, [], cmd_hole)
+
+	# ── Staircase ────────────────────────────────────────────────────────────
+	_make_staircase(
+		Vector3(stair_x, _terrain_y, stair_z_bottom),
+		stair_rise, stair_run, stair_width, 0.0)
+
+	_place_command_furniture(cx, cz, bw, bd, wt)
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.50, 1.4, Color(0.85, 0.90, 1.0))
+	_place_interior_lights(cx, cz, bw, bd, floor2_y + 3.4 - 0.50, 1.2, Color(0.85, 0.90, 1.0))
+
+	# Objective item — visual and position depend on mission type
+	var intel_x = cx
+	var intel_z = cz - hd * 0.25
+	match GameWorld.mission_type:
+		"intel":
+			_intel_item = _place_intel_item(intel_x, intel_z)
+			GameWorld.intel_position = Vector3(intel_x, _terrain_y + 0.75, intel_z)
+		"rescue":
+			_intel_item = _place_rescue_item(intel_x, intel_z)
+			GameWorld.intel_position = Vector3(intel_x, _terrain_y + 0.75, intel_z)
+		"sabotage":
+			_intel_item = _place_sabotage_target(intel_x, intel_z)
+			GameWorld.intel_position = Vector3(intel_x, _terrain_y + 0.5, intel_z)
+		"assassination":
+			GameWorld.intel_position = Vector3.ZERO  # no item — kill the commander
+
+func _place_command_furniture(cx: float, cz: float,
+		bw: float, bd: float, wt: float) -> void:
+	var rng = RandomNumberGenerator.new()
+	rng.seed = 0xC0DE_BABE
+	var iw = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	var mg = 0.5
+	# Place several heavy cover pieces
+	for _i in range(6):
+		var rx = rng.randf_range(-iw * 0.5 + mg, iw * 0.5 - mg)
+		var rz = rng.randf_range(-id_ * 0.5 + mg, id_ * 0.5 - mg)
+		match rng.randi() % 3:
+			0: _place_crate( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+			1: _place_table( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+			2: _place_barrel(cx + rx, cz + rz)
+
+func _place_intel_item(px: float, pz: float) -> MeshInstance3D:
+	var mat = StandardMaterial3D.new()
+	mat.albedo_color              = Color(0.05, 0.70, 1.00)
+	mat.emission_enabled          = true
+	mat.emission                  = Color(0.05, 0.70, 1.00)
+	mat.emission_energy_multiplier = 4.0
+	mat.shading_mode              = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(0.42, 0.42, 0.42)
+	bm.material = mat
+	var mi = MeshInstance3D.new()
+	mi.mesh     = bm
+	mi.position = Vector3(px, 0.72, pz)
+	add_child(mi)
+	return mi
+
+func _place_rescue_item(px: float, pz: float) -> MeshInstance3D:
+	# Green glowing capsule — represents the trapped agent
+	var mat = StandardMaterial3D.new()
+	mat.albedo_color              = Color(0.15, 0.95, 0.35)
+	mat.emission_enabled          = true
+	mat.emission                  = Color(0.10, 0.80, 0.25)
+	mat.emission_energy_multiplier = 3.5
+	mat.shading_mode              = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var cm = CapsuleMesh.new()
+	cm.radius   = 0.22
+	cm.height   = 0.90
+	cm.material = mat
+	var mi = MeshInstance3D.new()
+	mi.mesh     = cm
+	mi.position = Vector3(px, 0.55, pz)
+	add_child(mi)
+	return mi
+
+func _place_sabotage_target(px: float, pz: float) -> MeshInstance3D:
+	# Red/orange pulsing device — represents the sabotage target
+	var mat = StandardMaterial3D.new()
+	mat.albedo_color              = Color(0.85, 0.20, 0.05)
+	mat.emission_enabled          = true
+	mat.emission                  = Color(1.00, 0.35, 0.0)
+	mat.emission_energy_multiplier = 5.0
+	mat.shading_mode              = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(0.55, 0.38, 0.38)
+	bm.material = mat
+	var mi = MeshInstance3D.new()
+	mi.mesh     = bm
+	mi.position = Vector3(px, 0.50, pz)
+	add_child(mi)
+	return mi
+
+# ---- Typed cluster finder (armory / barracks / prison) ----------------------
+
+func _find_cluster_typed(tx: int, ty: int, terrain: String,
+		visited: Dictionary) -> Dictionary:
+	var w = 0
+	while tx + w < GameWorld.width and w < 8:
+		var t = _tile_at(tx + w, ty)
+		if t == null or t.terrain != terrain or visited.has(_key(tx + w, ty)):
+			break
+		w += 1
+	w = maxi(w, 1)
+
+	var h = 1
+	while ty + h < GameWorld.height and h < 8:
+		var row_ok = true
+		for xi in range(w):
+			var t = _tile_at(tx + xi, ty + h)
+			if t == null or t.terrain != terrain or visited.has(_key(tx + xi, ty + h)):
+				row_ok = false
+				break
+		if not row_ok:
+			break
+		h += 1
+
+	for yi in range(h):
+		for xi in range(w):
+			visited[_key(tx + xi, ty + yi)] = true
+	return {"tx": tx, "ty": ty, "w": w, "h": h}
+
+
+# ---- Armory -----------------------------------------------------------------
+# A fortified concrete block — thick walls, tall, dark steel-blue.
+# One door on the south face; no windows.
+
+func _make_armory(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.42
+	var wh  = 3.8
+	var dw  = 1.6
+	var dh  = 2.4
+	var mat = _mats["armory_wall"]
+
+	# Walls — single door on south face only
+	_house_wall(cx,            cz - hd + wt * 0.5, wh, wt, bw, true,  false, dw, dh, mat)
+	_house_wall(cx,            cz + hd - wt * 0.5, wh, wt, bw, true,  true,  dw, dh, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+
+	# Interior
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["armory_floor"]
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	# Flat roof (always visible — fortified, no roof-hide mechanic needed)
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.22, bd + 0.05)
+	rmesh.material = mat
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.11 + _terrain_y, cz)
+	add_child(ri)
+
+	# Interior — weapon racks (crates in a row)
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 91267) ^ (ty * 53891)
+	var iw = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	for _i in range(4):
+		var rx = rng.randf_range(-iw * 0.4, iw * 0.4)
+		var rz = rng.randf_range(-id_ * 0.4, id_ * 0.4)
+		_place_crate(cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.50, 0.9, Color(0.65, 0.90, 0.65))
+
+
+# ---- Warehouse --------------------------------------------------------------
+# Tall corrugated-metal storage shed.  Big open interior, wide roller door on
+# the south face (plus a north door on larger units), crates/barrels inside,
+# overhead industrial lighting.  Roof hides when the player is inside.
+
+func _make_warehouse(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.34
+	var wh  = 4.6                      # tall — warehouses tower over houses
+	var dw  = 2.8                      # wide roller door
+	var dh  = 3.2
+	var mat = _mats["warehouse"]
+	# Through-access on big units: door on south, and north too when wide enough.
+	var north_door := (w >= 5 or h >= 5)
+
+	# Walls
+	_house_wall(cx,            cz - hd + wt * 0.5, wh, wt, bw, true,  north_door, dw, dh, mat)
+	_house_wall(cx,            cz + hd - wt * 0.5, wh, wt, bw, true,  true,       dw, dh, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,            wh, wt, bd, false, false,      dw, dh, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,            wh, wt, bd, false, false,      dw, dh, mat)
+
+	# Interior concrete floor
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["concrete"]
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	# Flat roof — registered for the hide-when-inside mechanic.
+	var tile_set: Array = []
+	for yi in range(h):
+		for xi in range(w):
+			tile_set.append(Vector2i(tx + xi, ty + yi))
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.16, bd + 0.05)
+	rmesh.material = _mats["rooftop"]
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.08 + _terrain_y, cz)
+	add_child(ri)
+	_roofs.append({"node": ri, "tiles": tile_set})
+
+	# Interior stock — rows of crates and a few barrels.
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 73421) ^ (ty * 19237)
+	var iw = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	var crate_n: int = clampi(int(w * h / 3), 3, 10)
+	for _i in range(crate_n):
+		var rx = rng.randf_range(-iw * 0.42, iw * 0.42)
+		var rz = rng.randf_range(-id_ * 0.42, id_ * 0.42)
+		if rng.randf() < 0.75:
+			_place_crate(cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+		else:
+			_place_barrel(cx + rx, cz + rz)
+	# Overhead industrial lighting — cool white.
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.45, 1.0, Color(0.85, 0.90, 1.0))
+
+
+# ---- Barracks ---------------------------------------------------------------
+# Long military accommodation block — low profile, multiple entry points.
+
+func _make_barracks(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.26
+	var wh  = 2.6
+	var dw  = 1.4
+	var dh  = 2.1
+	var mat = _mats["barracks_wall"]
+
+	# Walls — doors on north and south (both long faces)
+	_house_wall(cx,            cz - hd + wt * 0.5, wh, wt, bw, true,  true,  dw, dh, mat)
+	_house_wall(cx,            cz + hd - wt * 0.5, wh, wt, bw, true,  true,  dw, dh, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+
+	# Interior floor
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["barracks_floor"]
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	# Low flat roof — hidden when player is inside
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.04, 0.14, bd + 0.04)
+	rmesh.material = _mats["barracks_roof"]
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.07 + _terrain_y, cz)
+	add_child(ri)
+
+	var tile_set: Array = []
+	for yi in range(h):
+		for xi in range(w):
+			tile_set.append(Vector2i(tx + xi, ty + yi))
+	_roofs.append({"node": ri, "tiles": tile_set})
+
+	# Bunk beds (pairs of stacked crates/tables)
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 73127) ^ (ty * 41941)
+	var iw  = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	var bunks = maxi(3, h + w - 1)
+	for _i in range(bunks):
+		var rx = rng.randf_range(-iw * 0.4, iw * 0.4)
+		var rz = rng.randf_range(-id_ * 0.4, id_ * 0.4)
+		_place_table(cx + rx, cz + rz, rng.randf_range(0.0, TAU))
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.40, 1.1, Color(0.95, 0.90, 0.75))
+
+
+# ---- Prison -----------------------------------------------------------------
+# Heavy concrete cell block — thick walls, barred windows, single entry.
+
+func _make_prison(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.44
+	var wh  = 3.4
+	var dw  = 1.6
+	var dh  = 2.2
+	var mat = _mats["prison_wall"]
+
+	# Walls — single door on south face
+	_house_wall(cx,            cz - hd + wt * 0.5, wh, wt, bw, true,  false, dw, dh, mat)
+	_house_wall(cx,            cz + hd - wt * 0.5, wh, wt, bw, true,  true,  dw, dh, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,            wh, wt, bd, false, false, dw, dh, mat)
+
+	# Barred windows — thin vertical bars across the upper portion of each wall
+	var bar_mat = _mats["prison_bars"]
+	var bar_h   = 0.70
+	var bar_y   = wh * 0.65
+	var bar_w   = 0.06
+
+	# North and south window bars
+	for sign_z in [-1, 1]:
+		var wz = cz + sign_z * (hd - wt * 0.5)
+		for bi in range(-1, 2):
+			var bx_pos = cx + bi * (bw * 0.22)
+			_make_wall_box(bx_pos, bar_y, wz, bar_w, bar_h, wt + 0.02, bar_mat)
+
+	# Interior floor
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = _mats["prison_floor"]
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	# Heavy flat roof
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.24, bd + 0.05)
+	rmesh.material = mat
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.12 + _terrain_y, cz)
+	add_child(ri)
+
+	# Interior — a few barrels suggesting cells
+	var rng = RandomNumberGenerator.new()
+	rng.seed = (tx * 61819) ^ (ty * 37423)
+	var iw  = bw - wt * 2.0
+	var id_ = bd - wt * 2.0
+	for _i in range(3):
+		var rx = rng.randf_range(-iw * 0.35, iw * 0.35)
+		var rz = rng.randf_range(-id_ * 0.35, id_ * 0.35)
+		_place_barrel(cx + rx, cz + rz)
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.50, 1.2, Color(0.95, 0.95, 1.0))
+
+
+# ---- Sandbag barrier --------------------------------------------------------
+# Low stacked-bag visual — no collision (cover is handled via Tile.cover_value).
+
+func _make_sandbag_barrier(cx: float, cz: float) -> void:
+	# A small compact sandbag position — three bags wide, two rows tall.
+	# Occupies roughly 1.4 m × 0.9 m, centred on the tile.
+	var mat  = _mats["sandbag"]
+	var bw   = 0.46   # individual bag width
+	var bd   = 0.34   # bag depth
+	var bh   = 0.20   # bag height
+	var gap  = 0.04   # gap between bags
+
+	# Bottom row: three bags side by side
+	for i in range(3):
+		var ox = (i - 1) * (bw + gap)
+		var mi   = MeshInstance3D.new()
+		var mesh = BoxMesh.new()
+		mesh.size     = Vector3(bw, bh, bd)
+		mesh.material = mat
+		mi.mesh     = mesh
+		mi.position = Vector3(cx + ox, _terrain_y + bh * 0.5, cz)
+		add_child(mi)
+
+	# Top row: two bags offset (staggered, like real sandbags)
+	for i in range(2):
+		var ox = (i - 0.5) * (bw + gap)
+		var mi   = MeshInstance3D.new()
+		var mesh = BoxMesh.new()
+		mesh.size     = Vector3(bw, bh * 0.9, bd * 0.9)
+		mesh.material = mat
+		mi.mesh     = mesh
+		mi.position = Vector3(cx + ox, _terrain_y + bh + bh * 0.45, cz)
+		add_child(mi)
+
+
+# ---- Windows -----------------------------------------------------------------
+# Fake window panels: a dark glass box overlaid on a wall face, plus a thin
+# frame around it.  Purely visual — no collision.
+#
+# wx,wz   = wall segment centre (same coords passed to _house_wall)
+# wall_h  = wall height
+# wt      = wall thickness
+# along_x = true → wall runs along X (faces ±Z); false → runs along Z (faces ±X)
+# has_door = skip windows if this segment has a door
+
+func _add_windows(wx: float, wz: float, wall_len: float, wall_h: float,
+		wt: float, along_x: bool, has_door: bool,
+		floor_y: float = 0.0, win_count: int = -1) -> void:
+	if has_door:
+		return
+	var win_w: float = 0.82
+	var win_h: float = 0.68
+	var win_y: float = floor_y + 1.30           # window sill height above floor
+	var win_cy: float = win_y + win_h * 0.5
+	var protrude: float = wt * 0.5 + 0.03       # place on outer face
+	var count: int = win_count if win_count >= 0 else maxi(1, int(wall_len / 3.5))
+	var spacing: float = wall_len / (count + 1)
+	for i in range(count):
+		var along_off: float = -wall_len * 0.5 + spacing * (i + 1)
+		var glass = MeshInstance3D.new()
+		var gm    = BoxMesh.new()
+		gm.size   = Vector3(win_w if along_x else wt + 0.06,
+							win_h,
+							wt + 0.06 if along_x else win_w)
+		gm.material = _mats["window"]
+		glass.mesh = gm
+		if along_x:
+			glass.position = Vector3(wx + along_off, win_cy, wz)
+		else:
+			glass.position = Vector3(wx, win_cy, wz + along_off)
+		add_child(glass)
+
+		# Thin frame
+		var fr   = MeshInstance3D.new()
+		var fm   = BoxMesh.new()
+		fm.size  = Vector3((win_w + 0.10) if along_x else wt + 0.04,
+						   win_h + 0.10,
+						   wt + 0.04 if along_x else (win_w + 0.10))
+		fm.material = _mats["window_frame"]
+		fr.mesh  = fm
+		# Place frame flush against outer wall face (slight Z/X offset depending on orientation)
+		if along_x:
+			fr.position = Vector3(wx + along_off, win_cy, wz + sign(wz) * protrude * 0.5)
+		else:
+			fr.position = Vector3(wx + sign(wx) * protrude * 0.5, win_cy, wz + along_off)
+		add_child(fr)
+
+# ---- Staircase ---------------------------------------------------------------
+# A single solid ramp (StaticBody3D + tilted BoxShape) for player traversal.
+# bottom_pos: 3D world position of the lower end centre (at ground level).
+# rise: vertical climb (metres).  run: horizontal length along ramp direction.
+# width: staircase lateral width.  yaw: rotation around Y (0 = runs along -Z).
+
+func _make_staircase(bottom_pos: Vector3, rise: float, run: float,
+		width: float, yaw: float = 0.0, add_nav_link: bool = true) -> void:
+	var hyp: float  = sqrt(rise * rise + run * run)
+	var angle: float = atan2(rise, run)   # pitch up from horizontal
+
+	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
+	var cs  = CollisionShape3D.new()
+	var bsh = BoxShape3D.new()
+	bsh.size = Vector3(width, 0.28, hyp)
+	cs.shape = bsh
+	body.add_child(cs)
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(width, 0.28, hyp)
+	bm.material = _mats["stair"]
+	mi.mesh = bm
+	body.add_child(mi)
+
+	# Centre the ramp: bottom is at floor level, top is at rise above floor.
+	body.position = Vector3(
+		bottom_pos.x,
+		bottom_pos.y + rise * 0.5,
+		bottom_pos.z - run * 0.5     # runs in -Z direction by default
+	)
+	body.rotation = Vector3(angle, yaw, 0.0)   # +angle: south end low, north end high
+	add_child(body)
+
+	# Handrail post at top and bottom (visual only)
+	for end_t in [0.0, 1.0]:
+		var rail_x: float = bottom_pos.x + width * 0.5 + 0.04
+		var rail_y: float = bottom_pos.y + rise * end_t + 1.0
+		var rail_z: float = bottom_pos.z - run * end_t
+		var post = MeshInstance3D.new()
+		var pm   = BoxMesh.new()
+		pm.size  = Vector3(0.08, 0.9, 0.08)
+		pm.material = _mats["stair"]
+		post.mesh = pm
+		post.position = Vector3(rail_x, rail_y + 0.45, rail_z)
+		add_child(post)
+
+	# NavigationLink3D — explicitly connects the two floor surfaces so guards
+	# can pathfind between floors without relying on the nav mesh voxel bake
+	# bridging the ramp geometry perfectly (which it often fails to do).
+	# start/end positions are in this node's local space; since World3D sits at
+	# the world origin the values are effectively world coordinates.
+	# Roof-access stairs skip this (add_nav_link=false) to keep the rooftop
+	# player-only — the 50° slope already exceeds the nav mesh max slope.
+	if add_nav_link:
+		var link = NavigationLink3D.new()
+		link.bidirectional  = true
+		# Bottom: 0.5 m south of stair base, on the lower floor surface
+		link.start_position = Vector3(bottom_pos.x, bottom_pos.y + 0.05, bottom_pos.z + 0.5)
+		# Top: 0.5 m past the stair head, on the upper floor surface
+		link.end_position   = Vector3(bottom_pos.x, bottom_pos.y + rise + 0.05, bottom_pos.z - run - 0.5)
+		add_child(link)
+
+		# Register with GameWorld so the belief system knows where floors connect.
+		var ts: float = Constants.TILE_SIZE
+		var stair_tile := Vector2i(
+			int(bottom_pos.x / ts),
+			int(bottom_pos.z / ts)
+		)
+		GameWorld.register_staircase(stair_tile, bottom_pos.y, bottom_pos.y + rise)
+
+# ---- Interior lighting -------------------------------------------------------
+# Places OmniLight3D fixtures near the ceiling inside a building footprint.
+# Scales light count with floor area; color tints buildings by type.
+
+func _place_interior_lights(cx: float, cz: float, bw: float, bd: float,
+		light_y: float, energy: float = 1.2,
+		color: Color = Color(1.0, 0.92, 0.78)) -> void:
+	var iw:   float = bw * 0.5 - 0.5
+	var id_:  float = bd * 0.5 - 0.5
+	var area: float = bw * bd
+	var offsets: Array
+	if area < 30.0:
+		offsets = [Vector2(0.0, 0.0)]
+	elif area < 80.0:
+		offsets = [Vector2(-iw * 0.40, -id_ * 0.40), Vector2(iw * 0.40, id_ * 0.40)]
+	else:
+		offsets = [
+			Vector2(-iw * 0.45, -id_ * 0.45),
+			Vector2( iw * 0.45, -id_ * 0.45),
+			Vector2(-iw * 0.45,  id_ * 0.45),
+			Vector2( iw * 0.45,  id_ * 0.45),
+		]
+	for off in offsets:
+		var omni = OmniLight3D.new()
+		omni.light_color  = color
+		omni.light_energy = energy
+		omni.omni_range   = maxf(bw, bd) * 0.70
+		omni.position     = Vector3(cx + off.x, light_y, cz + off.y)
+		add_child(omni)
+
+# ---- Second story shell ------------------------------------------------------
+# Builds walls + floor slab + flat rooftop + parapet for a second floor.
+# floor_y: y coordinate of the second floor slab top surface.
+# Returns the y of the rooftop surface for further stacking.
+
+func _make_upper_story(cx: float, cz: float, bw: float, bd: float,
+		floor_y: float, story_h: float, wt: float,
+		mat: StandardMaterial3D, with_doors: bool,
+		tile_set: Array, slab_hole: Dictionary = {}) -> float:
+	var hw: float     = bw * 0.5
+	var hd: float     = bd * 0.5
+	var slab_t: float = 0.28
+	var slab_y: float = floor_y - slab_t * 0.5
+	var floor_mat: StandardMaterial3D = _mats["command_floor"]
+
+	# Floor slab — visible from below as ceiling, walkable from above.
+	# When slab_hole is given, four pieces leave a stairwell opening.
+	if slab_hole.is_empty():
+		_make_slab_piece(cx, cz, bw, bd, slab_y, slab_t, floor_mat)
+	else:
+		var hx: float   = slab_hole.get("cx", cx)
+		var hz: float   = slab_hole.get("cz", cz)
+		var h_hw: float = slab_hole.get("w", 1.6) * 0.5
+		var h_hd: float = slab_hole.get("d", 1.8) * 0.5
+		# Left strip (west of hole, full building depth)
+		var ls_w: float = (hx - h_hw) - (cx - hw)
+		_make_slab_piece((cx - hw) + ls_w * 0.5, cz, ls_w, bd, slab_y, slab_t, floor_mat)
+		# Right strip (east of hole, full building depth)
+		var rs_w: float = (cx + hw) - (hx + h_hw)
+		_make_slab_piece((hx + h_hw) + rs_w * 0.5, cz, rs_w, bd, slab_y, slab_t, floor_mat)
+		# Front piece (south of hole, middle column only)
+		var fp_d: float = (hz - h_hd) - (cz - hd)
+		_make_slab_piece(hx, (cz - hd) + fp_d * 0.5, h_hw * 2.0, fp_d, slab_y, slab_t, floor_mat)
+		# Back piece (north of hole, middle column only)
+		var bp_d: float = (cz + hd) - (hz + h_hd)
+		_make_slab_piece(hx, (hz + h_hd) + bp_d * 0.5, h_hw * 2.0, bp_d, slab_y, slab_t, floor_mat)
+
+	# Second-story walls with real window openings
+	_wall_with_windows(cx,                 cz - hd + wt * 0.5, floor_y, story_h, wt, bw, true,  with_doors, 2.0, 1.0, mat)
+	_wall_with_windows(cx,                 cz + hd - wt * 0.5, floor_y, story_h, wt, bw, true,  with_doors, 2.0, 1.0, mat)
+	_wall_with_windows(cx + hw - wt * 0.5, cz,                 floor_y, story_h, wt, bd, false, false,       2.0, 1.0, mat)
+	_wall_with_windows(cx - hw + wt * 0.5, cz,                 floor_y, story_h, wt, bd, false, false,       2.0, 1.0, mat)
+
+	# Interior floor surface (visual) — omit when hole is present; slab tops are visible
+	if slab_hole.is_empty():
+		var fi    = MeshInstance3D.new()
+		var fmesh = PlaneMesh.new()
+		fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+		fmesh.material = _mats["command_floor"]
+		fi.mesh     = fmesh
+		fi.position = Vector3(cx, floor_y + 0.02 + _terrain_y, cz)
+		add_child(fi)
+
+	var roof_y: float = floor_y + story_h
+
+	# ── Roof access staircase params (computed first so the slab knows the hole) ─
+	# 50° slope: steep enough that the nav mesh (max 45°) won't route guards up it,
+	# but traversable by the player once floor_max_angle is raised to 50°.
+	var rss_angle: float = 50.0
+	var rss_width: float = 1.0
+	# Correct rise so ramp surface meets the slab top (roof_y + 0.22) exactly
+	var rss_rise:  float = story_h + 0.22 - 0.14 * cos(deg_to_rad(rss_angle))
+	var rss_run:   float = rss_rise / tan(deg_to_rad(rss_angle))
+	var rss_x:     float = cx                          # centred on building
+	var rss_z_bot: float = cz + hd * 0.25              # south quarter of building — accessible from all sides
+	var rss_z_top: float = rss_z_bot - rss_run
+
+	# ── Roof slab: 4 pieces with access hole above the staircase ────────────────
+	var rslab_t:   float = 0.22
+	var rslab_cy:  float = roof_y + rslab_t * 0.5
+	var rslab_mat: StandardMaterial3D = _mats["rooftop"]
+	var rh_w:  float = rss_width + 0.60   # hole width  (1.60 m — clears player capsule)
+	var rh_d:  float = rss_run   + 0.60   # hole depth  (stair run + 0.60 m margin)
+	var rh_cx: float = rss_x
+	var rh_cz: float = rss_z_top + rh_d * 0.5 - 0.10  # north edge 0.10 m past stair top
+	var rh_hw: float = rh_w * 0.5
+	var rh_hd: float = rh_d * 0.5
+	var rs_x0: float = cx - hw - 0.05    # slab west edge (matches original solid slab size)
+	var rs_x1: float = cx + hw + 0.05    # slab east edge
+	var rs_z0: float = cz - hd - 0.05   # slab north edge
+	var rs_z1: float = cz + hd + 0.05   # slab south edge
+	# Left strip (west of hole, full slab depth)
+	var r_ls_w: float = (rh_cx - rh_hw) - rs_x0
+	_make_slab_piece(rs_x0 + r_ls_w * 0.5, cz, r_ls_w, rs_z1 - rs_z0, rslab_cy, rslab_t, rslab_mat)
+	# Right strip (east of hole, full slab depth)
+	var r_rs_w: float = rs_x1 - (rh_cx + rh_hw)
+	_make_slab_piece((rh_cx + rh_hw) + r_rs_w * 0.5, cz, r_rs_w, rs_z1 - rs_z0, rslab_cy, rslab_t, rslab_mat)
+	# North piece (north of hole, hole-width column)
+	var r_np_d: float = (rh_cz - rh_hd) - rs_z0
+	_make_slab_piece(rh_cx, rs_z0 + r_np_d * 0.5, rh_w, r_np_d, rslab_cy, rslab_t, rslab_mat)
+	# South piece (south of hole, hole-width column)
+	var r_sp_d: float = rs_z1 - (rh_cz + rh_hd)
+	_make_slab_piece(rh_cx, (rh_cz + rh_hd) + r_sp_d * 0.5, rh_w, r_sp_d, rslab_cy, rslab_t, rslab_mat)
+
+	# Parapet walls around the rooftop perimeter (0.9 m tall)
+	var par_h: float = 0.90
+	var par_t: float = 0.20
+	var par_y: float = roof_y + par_h * 0.5
+	_make_wall_box(cx,                    par_y, cz - hd,  bw + par_t, par_h, par_t, mat)
+	_make_wall_box(cx,                    par_y, cz + hd,  bw + par_t, par_h, par_t, mat)
+	_make_wall_box(cx + hw + par_t * 0.5, par_y, cz,       par_t, par_h, bd,   mat)
+	_make_wall_box(cx - hw - par_t * 0.5, par_y, cz,       par_t, par_h, bd,   mat)
+
+	# Roof access staircase — player only (50° exceeds guard nav mesh max slope of 45°).
+	# add_nav_link=false keeps the rooftop a guard-free zone.
+	_make_staircase(Vector3(rss_x, floor_y + _terrain_y, rss_z_bot), rss_rise, rss_run, rss_width, 0.0, false)
+
+	return roof_y + 0.22   # top surface of roof slab
+
+# ---- Helpers -----------------------------------------------------------------
+
+func _tile_at(x: int, y: int) -> Tile:
+	if x < 0 or y < 0 or x >= GameWorld.width or y >= GameWorld.height:
+		return null
+	return GameWorld.world[y][x] as Tile
+
+func _key(x: int, y: int) -> String:
+	return "%d,%d" % [x, y]
+
+# ---- Materials ---------------------------------------------------------------
+
+func _build_materials() -> void:
+	var palette: Dictionary = {
+		"open":           Color(0.20, 0.28, 0.12),   # lawn / yard grass
+		"road":           Color(0.28, 0.26, 0.22),   # asphalt
+		"building":       Color(0.44, 0.36, 0.28),
+		"wall":           Color(0.36, 0.32, 0.28),
+		"rubble":         Color(0.52, 0.42, 0.30),
+		"forest":         Color(0.09, 0.17, 0.06),   # dark forest floor
+		"alley":          Color(0.16, 0.15, 0.12),
+		"market":         Color(0.40, 0.30, 0.18),
+		"house_interior": Color(0.24, 0.22, 0.20),
+		"house_roof":     Color(0.30, 0.22, 0.16),
+		"crate":          Color(0.55, 0.38, 0.18),
+		"barrel":         Color(0.22, 0.30, 0.18),
+		"furniture":      Color(0.48, 0.32, 0.18),
+		"tree_trunk":     Color(0.26, 0.16, 0.07),   # dark bark
+		"foliage_light":  Color(0.18, 0.46, 0.10),   # bright leaf green
+		"foliage_dark":   Color(0.08, 0.28, 0.06),   # deep canopy green
+		"command_wall":   Color(0.30, 0.30, 0.34),   # grey concrete
+		"command_floor":  Color(0.18, 0.18, 0.20),   # dark interior
+		# New structure types
+		"armory_wall":    Color(0.24, 0.28, 0.42),   # dark steel-blue concrete
+		"armory_floor":   Color(0.14, 0.14, 0.20),
+		"barracks_wall":  Color(0.26, 0.36, 0.18),   # military olive drab
+		"barracks_floor": Color(0.16, 0.20, 0.12),
+		"barracks_roof":  Color(0.22, 0.30, 0.14),
+		"prison_wall":    Color(0.28, 0.22, 0.30),   # dark stone, slight purple
+		"prison_floor":   Color(0.14, 0.12, 0.16),
+		"prison_bars":    Color(0.40, 0.38, 0.36),   # oxidised iron
+		"sandbag":        Color(0.56, 0.46, 0.26),   # sandy tan
+		"window":         Color(0.10, 0.14, 0.20),   # dark glass
+		"window_frame":   Color(0.32, 0.30, 0.26),   # pale trim
+		"rooftop":        Color(0.22, 0.22, 0.24),   # flat roof surface
+		"stair":          Color(0.30, 0.28, 0.26),   # concrete step
+		# Industrial / compound terrain
+		"concrete":       Color(0.34, 0.34, 0.36),   # pale grey lot
+		"dirt":           Color(0.32, 0.26, 0.18),   # packed earth (parking / dock apron)
+		"fence":          Color(0.40, 0.40, 0.42),   # chain-link / steel
+		"watchtower":     Color(0.30, 0.27, 0.22),   # weathered timber/steel tower
+		"warehouse":      Color(0.38, 0.38, 0.40),   # corrugated metal
+		"container":      Color(0.50, 0.32, 0.22),   # base rust (varied per-instance)
+		"rail":           Color(0.18, 0.17, 0.16),   # dark ballast
+		# Rural terrain
+		"field":          Color(0.42, 0.52, 0.14),   # crop green / golden stubble
+		# Distinct site structures
+		"radio_mast":     Color(0.52, 0.52, 0.58),   # galvanised steel lattice
+		"silo":           Color(0.70, 0.67, 0.58),   # weathered corrugated metal
+	}
+	for key in palette:
+		var mat = StandardMaterial3D.new()
+		mat.albedo_color = palette[key]
+		mat.roughness    = 0.88
+		_mats[key] = mat

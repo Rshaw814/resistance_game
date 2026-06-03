@@ -1,0 +1,10 @@
+.DS_Store
+.godot/
+.claude/
+active_models/
+datasets/
+*.tmp
+*.log
+__pycache__/
+*.pyc
+

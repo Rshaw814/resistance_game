@@ -1,0 +1,43 @@
+; Engine configuration file.
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
+
+config_version=5
+
+[animation]
+
+compatibility/default_parent_skeleton_in_mesh_instance_3d=true
+
+[application]
+
+config/name="Resistance"
+config/version="0.1.0"
+run/main_scene="res://scenes/Main.tscn"
+config/features=PackedStringArray("4.6", "Forward Plus")
+config/icon="res://icon.svg"
+
+[autoload]
+
+Constants="*res://autoloads/Constants.gd"
+GameWorld="*res://autoloads/GameWorld.gd"
+SimulationRunner="*res://autoloads/SimulationRunner.gd"
+LosSystem="*res://systems/LosSystem.gd"
+NoiseSystem="*res://systems/NoiseSystem.gd"
+CommandSystem="*res://systems/CommandSystem.gd"
+WorldGenSystem="*res://systems/WorldGenSystem.gd"
+WorldGenIndustrial="*res://systems/WorldGenIndustrial.gd"
+WorldGenRural="*res://systems/WorldGenRural.gd"
+WorldGenMilitaryCamp="*res://systems/WorldGenMilitaryCamp.gd"
+WorldGenUrban="*res://systems/WorldGenUrban.gd"
+WorldGenRegion="*res://systems/WorldGenRegion.gd"
+TerrainPass="*res://systems/TerrainPass.gd"
+OccupationPlanner="*res://systems/OccupationPlanner.gd"
+
+[display]
+
+window/size/viewport_width=1920
+window/size/viewport_height=1080

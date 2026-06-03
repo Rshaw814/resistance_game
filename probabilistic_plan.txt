@@ -1,0 +1,194 @@
+This combination is actually more powerful than either approach alone. Let me explain why they're synergistic and then lay out the unified plan.
+
+---
+
+## Why They Fit Together Perfectly
+
+Your instinct and mine address two different but dependent problems:
+
+**My approach** gives you the right *representation* — a richer, probabilistically grounded description of the world state at each moment (expected danger, guard position uncertainty, P(coast clears in N ticks)).
+
+**Your approach** gives you the right *decisions* — rather than hand-crafted thresholds like `if danger > tolerance * personality_risk`, a learned function trained on actual simulation outcomes figures out what the threshold should be, and whether it should even be a threshold at all.
+
+Without probabilistic features, your training data is impoverished — the model is trying to learn from coarse, noisy signals. Without learning, my probabilistic features are still wired to arbitrary decision rules. Together: rich features → meaningful training data → well-grounded decisions → better simulations → better training data.
+
+The other critical insight is that **you already have the training environment**. Bulk simulation mode runs thousands of operative missions right now. It just doesn't record anything. Turning that into a data engine is the unlock.
+
+---
+
+## The Unified Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    POLICY  π                            │
+│   state_features → action_scores → decision             │
+│   (currently: hand-crafted thresholds)                  │
+│   (goal: learned weights from simulation data)          │
+└────────────────────┬────────────────────────────────────┘
+                     │ drives
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│              SIMULATION ENGINE                          │
+│   Bulk mode: N runs × M ticks                           │
+│   Records: (state_features, action, outcome) per tick   │
+└────────────────────┬────────────────────────────────────┘
+                     │ produces
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│              TRAINING DATASET                           │
+│   Each row: what was the state, what did we do,         │
+│             did the run succeed, how long did it take?  │
+└────────────────────┬────────────────────────────────────┘
+                     │ trains
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│              LEARNED MODEL                              │
+│   Replaces hand-crafted thresholds with weights         │
+│   that actually predict success from real runs          │
+└────────────────────┘
+          ↑ feeds back into Policy π — loop repeats
+```
+
+---
+
+## What "State Features" Means Here
+
+This is where probabilistic modeling becomes crucial. The richer and more meaningful your feature vector at each decision point, the more your model can learn. Compare:
+
+**Current (point-estimate features):**
+- `danger_at(pos)` — scalar from point guard positions
+- `known_guards.size()` — integer count
+- `confidence` — slowly-moving scalar
+
+**With probabilistic features:**
+- `expected_danger(pos)` — integrated over guard position distributions
+- `P(guard in corridor X within 3 ticks)` — from diffusion model
+- `uncertainty_mass` — how spread-out are the distributions (high = we know little)
+- `P(path to objective is clear)` — sampled from forward simulations
+- `information_value(recon)` — how much would a scan reduce uncertainty
+
+The second set is vastly more learnable. A model trained on it can discover things like "when uncertainty is high AND danger is moderate, recon is almost always better than committing to a path" — a conclusion no human would think to hard-code.
+
+---
+
+## The Training Data Structure
+
+At every meaningful decision point during a simulation, you log a row:
+
+```
+{
+  # Identity
+  "run_id": 4821,
+  "tick": 34,
+  "operative_id": 0,
+
+  # State features (probabilistic)
+  "expected_danger": 3.2,
+  "uncertainty_mass": 0.61,
+  "p_path_clear": 0.44,
+  "p_detected_next5": 0.18,
+
+  # State features (factual)
+  "confidence": 0.42,
+  "known_guard_count": 3,
+  "hp_fraction": 0.85,
+  "ammo": 6,
+  "distance_to_objective": 14,
+  "distance_to_extraction": 22,
+  "objective_complete": false,
+  "mission_type": "intel",
+  "turns_elapsed": 34,
+  "current_state": "plan_to_objective",
+
+  # Decision
+  "action_taken": "hide",
+  "alternatives_scored": {"move": 0.4, "hide": 0.7, "reroute": 0.3},
+
+  # Outcome (filled in after run completes)
+  "run_success": true,
+  "ticks_to_completion": 81,
+  "was_detected": false,
+  "outcome_score": 0.87    # composite: success + speed + stealth
+}
+```
+
+The `outcome_score` is the target label. With enough rows, a model learns: "decisions that look like row X tend to produce outcome score Y."
+
+---
+
+## Credit Assignment — the Hard Problem
+
+This is the trickiest part. A run has 80 decisions. It succeeds. Which decisions *caused* the success? Three approaches, in order of sophistication:
+
+**1. Run-level labeling (start here)**
+Every decision in a successful run gets label = 1. Every decision in a failed run gets label = 0. Crude, but already useful — patterns emerge across thousands of runs.
+
+**2. Reward shaping**
+Define per-tick intermediate rewards:
+- +0.05 per tick survived without detection
+- +0.3 on objective complete
+- +0.5 on extraction
+- -0.4 on detection
+- -1.0 on elimination
+
+Label each decision with the discounted future reward from that point, not the final outcome. Much better credit assignment.
+
+**3. Counterfactual evaluation**
+At decision points, simulate the alternatives too: "what would have happened if I moved instead of hid?" The delta in outcome is the credit specifically attributable to that choice. Expensive but precise — and you already have a fast simulation engine to do it.
+
+Start with (1), move to (2) quickly, treat (3) as a future optimization.
+
+---
+
+## What Gets Learned
+
+Rather than one monolithic model, you have several learnable components that map cleanly to existing functions:
+
+| Current hand-crafted | Learned replacement |
+|---|---|
+| `_should_hide(danger)` probability curve | `P(hide | features)` classifier |
+| `danger_tolerance × personality_risk` | Learned threshold per mission phase |
+| A* danger weight `lerpf(5.0, 1.5, confidence)` | Learned weight function |
+| `max_hide_ticks` constant | Learned expected wait time |
+| Commander order selection | `P(order_type | squad_state)` |
+| `personality_risk` random init | Replaced by calibrated risk function |
+
+Each of these is a small model — a few weights, not a deep network. They run in GDScript with no external dependencies.
+
+---
+
+## Phased Roadmap
+
+### Phase 1 — Probabilistic guard belief model
+Diffusion-based position distributions, uncertainty quantification, expected danger map. This is the **feature engineering** phase — producing inputs that are actually worth learning from.
+
+### Phase 2 — Simulation instrumentation
+Add a logging layer to bulk mode. Record decision points, features, actions. After each bulk batch, write a dataset file. No model yet — just data collection. Lets you inspect the data before trying to learn from it.
+
+### Phase 3 — Parameter optimization (quickest win)
+Use the logged data to optimize the existing hand-crafted constants ({`danger_tolerance`, `max_hide_ticks`, danger weights, `RECON_DURATION`, etc.) via a simple hill-climb or grid search over bulk run outcomes. No new model — just data-driven tuning of what's already there. **This immediately produces better behaviour with minimal code change.**
+
+### Phase 4 — Learned decision functions
+Replace `_should_hide()` first (clearest input/output). Train a logistic regression on features → hide/move decision labeled by run outcome. Import weights into GDScript as constants. Measure improvement via bulk success rate. Repeat for other decision points.
+
+### Phase 5 — Forward simulation scoring
+Before committing to a path, sample N futures from the guard diffusion model and run the operative through each. Score paths by actual simulated success rate. This is the most direct answer to "optimise for resistance success."
+
+### Phase 6 — Iterative self-improvement
+Trained policy runs bulk simulations → generates better training data → retrains policy → runs better simulations. Each cycle should increase the bulk success rate. Guard AI can be co-evolved the same way — adversarial improvement loop.
+
+---
+
+## Practical Constraints Worth Discussing Before Coding
+
+**GDScript vs. external training:** GDScript can't train models efficiently. The clean split is: *data generation* in Godot (where the simulation lives), *training* in Python (where numpy/sklearn/torch live), *inference* in GDScript (just matrix multiplies with pre-computed weights). The weights are small enough to store as GDScript constants.
+
+**Generalization:** A model trained on one map type might overfit to it. The probabilistic features help here — expected danger is meaningful across map configurations in a way that raw tile positions aren't. Also, running training across procedurally varied maps (which the generator already produces) is the natural solution.
+
+**Interpretability:** Learned models are harder to debug than thresholds. Worth keeping a flag to run the old hand-crafted logic alongside for comparison during development.
+
+**Where to start:** Phase 3 (parameter optimization) gives the fastest feedback loop and builds the instrumentation you need for Phase 4. It's also easy to validate — you can directly measure whether bulk success rate improved.
+
+---
+
+**Does this match the direction you had in mind? The key question before coding is: do you want the training/inference pipeline to be fully in-engine (GDScript, simpler but limited), or split between Godot for data generation and Python for model training (more powerful, requires a data pipeline)?**

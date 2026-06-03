@@ -1,0 +1,55 @@
+[gd_scene load_steps=9 format=3 uid="uid://main"]
+
+[ext_resource type="Script" path="res://scenes/Main.gd" id="1_main"]
+[ext_resource type="Script" path="res://scenes/DebugUI.gd" id="2_debug"]
+[ext_resource type="Script" path="res://scenes/World3D.gd" id="3_world"]
+[ext_resource type="Script" path="res://scenes/Player3D.gd" id="4_player"]
+[ext_resource type="Script" path="res://scenes/PatrolManager3D.gd" id="5_patrol"]
+[ext_resource type="Script" path="res://scenes/NavManager.gd" id="6_nav"]
+
+[sub_resource type="Environment" id="Env_1"]
+background_mode = 1
+background_color = Color(0.08, 0.08, 0.12, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.28, 0.30, 0.38, 1)
+ambient_light_energy = 0.6
+fog_enabled = true
+fog_density = 0.004
+fog_aerial_perspective = 0.3
+
+[sub_resource type="ProceduralSkyMaterial" id="Sky_1"]
+sky_top_color = Color(0.08, 0.10, 0.18, 1)
+sky_horizon_color = Color(0.20, 0.18, 0.14, 1)
+ground_bottom_color = Color(0.05, 0.05, 0.05, 1)
+
+[node name="Main" type="Node"]
+script = ExtResource("1_main")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env_1")
+
+[node name="World3D" type="Node3D" parent="."]
+script = ExtResource("3_world")
+
+[node name="Player3D" type="CharacterBody3D" parent="."]
+script = ExtResource("4_player")
+
+[node name="PatrolManager3D" type="Node3D" parent="."]
+script = ExtResource("5_patrol")
+
+[node name="NavManager" type="Node" parent="."]
+script = ExtResource("6_nav")
+
+[node name="StrategicCamera" type="Camera3D" parent="."]
+current = true
+projection = 0
+fov = 60.0
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866, -0.35, 0.354, 0, 0.71, 0.704, -0.5, -0.606, 0.612, 0, 60, 30)
+light_color = Color(1.0, 0.95, 0.85, 1)
+light_energy = 1.2
+shadow_enabled = true
+
+[node name="DebugUI" type="CanvasLayer" parent="."]
+script = ExtResource("2_debug")
