@@ -17,6 +17,7 @@ var player_floor:     int   = 0     # floor index (0=ground, 1=first upper, …)
 
 ## Set by PatrolManager3D on _ready(); used by Player3D aim assist to read true 3D guard positions.
 var patrol_manager_3d: Node = null
+var world_3d: Node = null   # World3D scene node — exposes ground_surface_y()
 
 ## 0 = fully exposed, 1 = fully covered from all active threats.
 ## Written by Player3D cover scan each physics tick; read by Main.gd HUD.
@@ -46,6 +47,13 @@ var height: int = Constants.GRID_H
 var sim_tick: int = 0
 var event_log: Array = []       # Array of {tick, message}
 
+# Time of day in [0,1) — 0 = midnight, 0.5 = midday.  Currently derived from
+# sim_tick; when a real day/night cycle is added, repoint this to the clock and
+# civilian schedules follow automatically.
+const DAY_TICKS: int = 300      # sim ticks per full day (placeholder)
+func time_of_day() -> float:
+	return fmod(float(sim_tick) / float(DAY_TICKS), 1.0)
+
 # Enemy command system — created/reset by generate(); ticked in advance_tick().
 var enemy_cmd: EnemyCommandSystem = null
 
@@ -66,6 +74,161 @@ var commander_id:  int    = -1
 var commander_eliminated: bool = false
 var bomb_planted:  bool  = false
 var bomb_timer:    int   = 0
+
+# Civilians (lightly-simulated non-combatants)
+var civilians: Array = []   # Array[CivilianAgent]
+var civilian_casualties: int   = 0
+var resistance_support:  float = 0.5   # 0–1 popular support for the resistance
+
+# --- Street & address indexing (R5) -----------------------------------------
+# Names are empty for now; the structure is what we set up so navigation,
+# addresses, and district-aware logic can plug in later.
+var street_grid:   Array = []   # 2D int, -1 = not a street tile
+var streets:       Array = []   # [{id, class, tiles, name}]
+var district_grid: Array = []   # 2D int, -1 = no district
+var districts:     Array = []   # [{id, type, centroid, name}]
+
+const _STREET_CLASS: Dictionary = {
+	"avenue": "major", "road": "minor", "dirt": "minor", "alley": "alley",
+}
+
+
+# Street id at a tile, or -1.
+func street_at(t: Vector2i) -> int:
+	if street_grid.is_empty() or t.y < 0 or t.y >= height or t.x < 0 or t.x >= width:
+		return -1
+	return (street_grid[t.y] as Array)[t.x]
+
+
+# District id at a tile, or -1.
+func district_at(t: Vector2i) -> int:
+	if district_grid.is_empty() or t.y < 0 or t.y >= height or t.x < 0 or t.x >= width:
+		return -1
+	return (district_grid[t.y] as Array)[t.x]
+
+
+# Address of a tile: nearest street + house number (position along it) + district.
+func address_of(t: Vector2i) -> Dictionary:
+	var best_sid: int = -1
+	var best_d: int   = 999
+	var best_tile := Vector2i(-1, -1)
+	for r in range(0, 5):
+		for dy in range(-r, r + 1):
+			for dx in range(-r, r + 1):
+				if maxi(abs(dx), abs(dy)) != r:
+					continue
+				var n := Vector2i(t.x + dx, t.y + dy)
+				var sid := street_at(n)
+				if sid >= 0:
+					var dd: int = abs(dx) + abs(dy)
+					if dd < best_d:
+						best_d = dd; best_sid = sid; best_tile = n
+		if best_sid >= 0:
+			break
+	var house: int = 0
+	if best_sid >= 0:
+		var st := streets[best_sid] as Dictionary
+		house = (st["tiles"] as Array).find(best_tile)
+	return {"street": best_sid, "house_number": maxi(house, 0),
+		"district": district_at(t)}
+
+
+# Build the street index from road/avenue/alley tiles.  A "street" is a maximal
+# straight run; each tile joins whichever run (horizontal vs vertical) is longer.
+func _build_street_index() -> void:
+	streets.clear()
+	street_grid = []
+	if world.is_empty():
+		return
+	var hlen: Array = []
+	var vlen: Array = []
+	for y in range(height):
+		var sr: Array = []; var hr: Array = []; var vr: Array = []
+		for _x in range(width):
+			sr.append(-1); hr.append(0); vr.append(0)
+		street_grid.append(sr); hlen.append(hr); vlen.append(vr)
+
+	# Run lengths.
+	for y in range(height):
+		var x: int = 0
+		while x < width:
+			if _is_street_tile(x, y):
+				var x2: int = x
+				while x2 < width and _is_street_tile(x2, y): x2 += 1
+				for xi in range(x, x2): (hlen[y] as Array)[xi] = x2 - x
+				x = x2
+			else: x += 1
+	for x in range(width):
+		var y: int = 0
+		while y < height:
+			if _is_street_tile(x, y):
+				var y2: int = y
+				while y2 < height and _is_street_tile(x, y2): y2 += 1
+				for yi in range(y, y2): (vlen[yi] as Array)[x] = y2 - y
+				y = y2
+			else: y += 1
+
+	var sid: int = 0
+	# Horizontal-dominant streets.
+	for y in range(height):
+		var x: int = 0
+		while x < width:
+			if _is_street_tile(x, y) and (hlen[y] as Array)[x] >= (vlen[y] as Array)[x] \
+					and (street_grid[y] as Array)[x] == -1:
+				var tiles: Array = []
+				var xi: int = x
+				while xi < width and _is_street_tile(xi, y) \
+						and (hlen[y] as Array)[xi] >= (vlen[y] as Array)[xi] \
+						and (street_grid[y] as Array)[xi] == -1:
+					(street_grid[y] as Array)[xi] = sid
+					tiles.append(Vector2i(xi, y)); xi += 1
+				streets.append({"id": sid, "class": _class_of(tiles[0]),
+					"tiles": tiles, "name": ""})
+				sid += 1
+				x = maxi(xi, x + 1)
+			else: x += 1
+	# Vertical-dominant streets.
+	for x in range(width):
+		var y: int = 0
+		while y < height:
+			if _is_street_tile(x, y) and (street_grid[y] as Array)[x] == -1:
+				var tiles: Array = []
+				var yi: int = y
+				while yi < height and _is_street_tile(x, yi) \
+						and (street_grid[yi] as Array)[x] == -1:
+					(street_grid[yi] as Array)[x] = sid
+					tiles.append(Vector2i(x, yi)); yi += 1
+				streets.append({"id": sid, "class": _class_of(tiles[0]),
+					"tiles": tiles, "name": ""})
+				sid += 1
+				y = maxi(yi, y + 1)
+			else: y += 1
+
+
+func _is_street_tile(x: int, y: int) -> bool:
+	return _STREET_CLASS.has((world[y][x] as Tile).terrain)
+
+
+func _class_of(t: Vector2i) -> String:
+	return _STREET_CLASS.get((world[t.y][t.x] as Tile).terrain, "minor")
+
+
+# Apply harm to a civilian, attributing the killing faction for consequences.
+# faction: "occupier" (atrocities rally support) | "resistance" (collateral erodes it)
+func harm_civilian(civ, amount: int, faction: String) -> void:
+	if civ == null or not civ.is_alive():
+		return
+	civ.take_damage(amount, faction)
+	if not civ.is_alive():
+		civilian_casualties += 1
+		if faction == "occupier":
+			resistance_support = minf(1.0, resistance_support + 0.03)
+			log_event("A civilian killed by the occupation — anger spreads (support %.0f%%)."
+				% (resistance_support * 100.0))
+		elif faction == "resistance":
+			resistance_support = maxf(0.0, resistance_support - 0.05)
+			log_event("A civilian died in resistance crossfire — support falls (%.0f%%)."
+				% (resistance_support * 100.0))
 
 # Mission framework (OvertakeCommandCenter and future structured missions)
 var buildings:       Array               = []   # Array of building dicts from WorldGenSystem
@@ -177,6 +340,9 @@ func generate() -> void:
 	corpses.clear()
 	event_log.clear()
 	buildings.clear()
+	civilians.clear()
+	civilian_casualties = 0
+	resistance_support  = 0.5
 	floor_stairs.clear()
 	floor_heights        = [0.0]
 	player_floor         = 0
@@ -231,7 +397,14 @@ func generate() -> void:
 		TerrainPass.apply(world, world_archetype, width, height)
 
 	# Occupation layer: score + stamp strategic sites, place guards, populate buildings[].
-	OccupationPlanner.place(world, patrols, buildings, world_archetype, width, height)
+	# Connectivity gate — objective sites must be reachable from the player start.
+	var reach := _flood_reachable(Constants.PLAYER_START)
+	OccupationPlanner.place(world, patrols, buildings, world_archetype, width, height, reach)
+
+	# Populate a light civilian presence (homes + nearby workplaces).  Recompute
+	# reachability first — occupation just stamped new objective buildings.
+	reach = _flood_reachable(Constants.PLAYER_START)
+	CivilianSystem.populate(world, civilians, width, height, reach)
 
 	# Validate the generated world — log any reachability problems.
 	_validate_world()
@@ -358,6 +531,9 @@ func advance_tick() -> void:
 	# 5. Resistance cell orders
 	var cell_msgs = CommandSystem.execute_all(world, resistance_cells, patrols, player, sim_tick)
 	messages.append_array(cell_msgs)
+
+	# 5b. Civilians — schedule + commute movement.
+	CivilianSystem.tick(world, civilians)
 
 	# 6. Knowledge decay
 	player.knowledge.decay_all(sim_tick)

@@ -47,10 +47,10 @@ var P: Dictionary = {
 	"u_suburban":          0.24,   # density in [this, u_urban) → suburban (the majority)
 	"u_fringe":            0.12,   # rural with density ≥ this → residential rural (more houses)
 
-	# Street grid (Phase B) — a uniform hierarchical grid over the developed area.
-	"block_size":          8,        # tiles between local street centre-lines
-	"arterial_every":      4,        # every Nth grid line is a wide arterial
-	"arterial_width":      2,        # arterial road width in tiles (locals are 1)
+	# Minor street grids (Phase 3) — per-zone spacing so downtown reads tighter
+	# than the suburbs, with a different offset so the two grids don't align.
+	"minor_urban_spacing":    5,
+	"minor_suburban_spacing": 9,
 
 	# Block fill (Phase C) — devlevel thresholds + per-type building depth.
 	"downtown_level":      0.55,     # devlevel ≥ this → downtown block (deep, tall)
@@ -124,10 +124,18 @@ func generate(width: int, height: int,
 	_place_installations()
 	_apply_base_terrain()
 
-	# Roads first — everything connects to them.
-	_roads_grid()
+	# Roads first — everything connects to them.  Hierarchy: minor grid, then the
+	# major avenue skeleton overlaid on top (overwrites road on the skeleton),
+	# then connectors and rural lanes that tie into it.
+	_roads_minor()
+	_roads_major()
 	_roads_installation_connectors()
 	_roads_rural_lanes()
+	_roads_alleys()   # bisect large blocks with 1-tile service lanes
+
+	# Civic landmarks claim whole blocks BEFORE normal block fill, so they're
+	# never overwritten (their terrain isn't "open", so block fill skips it).
+	_place_civic_buildings()
 
 	# Buildings.
 	_buildings_blocks()
@@ -351,63 +359,37 @@ func _apply_base_terrain() -> void:
 # Phase 2 — Roads
 # =============================================================================
 
-# Continuous hierarchical street grid laid over the WHOLE developed footprint.
-# Uniform spacing → consistent rectangular blocks (the basis for Phase C fill).
-# Every Nth line is a 2-tile arterial; the rest are 1-tile local streets.  Roads
-# are painted only on developed, non-installation tiles, so they stop cleanly at
-# the rural boundary.  A grid over a contiguous footprint is fully connected.
-func _roads_grid() -> void:
-	_arterials = []   # kept for connector compatibility (anchors on grid lines)
-	_vlines = []
-	_hlines = []
+# Minor street grids — a TIGHT grid in the urban core and a LOOSER, offset grid
+# in the suburbs.  Painted on developed open ground; never over avenues (majors)
+# or installations, so local streets naturally meet the arterial skeleton.
+func _roads_minor() -> void:
+	_arterials = []   # connectors fall back to routing toward the city centre
 	if _developed.is_empty():
 		return
-	var block: int    = int(P["block_size"])
-	var art_every: int = int(P["arterial_every"])
-	var art_w: int    = int(P["arterial_width"])
+	var sp_u: int = int(P["minor_urban_spacing"])
+	var sp_s: int = int(P["minor_suburban_spacing"])
+	# Different anchors so the two grids don't line up at the urban/suburban seam.
+	var oxu: int = _city.x % sp_u
+	var oyu: int = _city.y % sp_u
+	var oxs: int = (_city.x + sp_s / 2) % sp_s
+	var oys: int = (_city.y + sp_s / 2) % sp_s
 
-	# Anchor the grid to the city centre so downtown sits on clean intersections.
-	var ox: int = _city.x % block
-	var oy: int = _city.y % block
+	for y in range(_h):
+		for x in range(_w):
+			if not _developed[y][x] or _protected[y][x]:
+				continue
+			var t := _world[y][x] as Tile
+			if t.terrain != "open":
+				continue   # never overwrite avenues, existing roads, etc.
+			var on_grid := false
+			match _zones[y][x]:
+				Z_URBAN:
+					on_grid = (x - oxu) % sp_u == 0 or (y - oyu) % sp_u == 0
+				Z_SUBURBAN:
+					on_grid = (x - oxs) % sp_s == 0 or (y - oys) % sp_s == 0
+			if on_grid:
+				t.terrain = "road"
 
-	# Vertical lines.
-	var li: int = 0
-	var x: int = ox
-	while x < _w:
-		var w_line: int = art_w if (li % art_every == 0) else 1
-		for dx in range(w_line):
-			_paint_road_line(x + dx, true)
-		_vlines.append(Vector2i(x, w_line))
-		if li % art_every == 0:
-			_arterials.append(Vector2i(x, _city.y))
-		x += block
-		li += 1
-
-	# Horizontal lines.
-	li = 0
-	var y: int = oy
-	while y < _h:
-		var w_line: int = art_w if (li % art_every == 0) else 1
-		for dy in range(w_line):
-			_paint_road_line(y + dy, false)
-		_hlines.append(Vector2i(y, w_line))
-		y += block
-		li += 1
-
-
-# Paint one full grid line (column if `vertical`, else row) on developed,
-# non-installation tiles only.
-func _paint_road_line(idx: int, vertical: bool) -> void:
-	if vertical:
-		if idx < 0 or idx >= _w: return
-		for yy in range(_h):
-			if _developed[yy][idx] and not _protected[yy][idx]:
-				(_world[yy][idx] as Tile).terrain = "road"
-	else:
-		if idx < 0 or idx >= _h: return
-		for xx in range(_w):
-			if _developed[idx][xx] and not _protected[idx][xx]:
-				(_world[idx][xx] as Tile).terrain = "road"
 
 
 # Connect each installation gate to the road network with the SHORTEST link:
@@ -456,8 +438,114 @@ func _roads_rural_lanes() -> void:
 		_draw_road(Vector2i(ax, ay), _city, "dirt", false, true)
 
 
+# Service alleys — bisect each large block with a 1-tile through-lane connecting
+# opposite streets.  Runs after roads, before buildings, so block fill splits
+# around the alley (and buildings gain alley frontage).
+const ALLEY_MIN_BLOCK: int = 8   # min block dimension that earns an alley
+
+func _roads_alleys() -> void:
+	for blk in _flood_blocks():
+		var tiles := blk["tiles"] as Array
+		var mnx := _w; var mny := _h; var mxx := 0; var mxy := 0
+		for p_obj in tiles:
+			var p := p_obj as Vector2i
+			mnx = mini(mnx, p.x); mny = mini(mny, p.y)
+			mxx = maxi(mxx, p.x); mxy = maxi(mxy, p.y)
+		var bw: int = mxx - mnx + 1
+		var bh: int = mxy - mny + 1
+		if maxi(bw, bh) < ALLEY_MIN_BLOCK:
+			continue
+		var tset := blk["set"] as Dictionary
+		var c := blk["centroid"] as Vector2i
+		# Carve along the longer axis through the centroid.
+		if bw >= bh:
+			for x in range(mnx, mxx + 1):
+				var q := Vector2i(x, c.y)
+				if tset.has(q):
+					(_world[q.y][q.x] as Tile).terrain = "alley"
+		else:
+			for y in range(mny, mxy + 1):
+				var q := Vector2i(c.x, y)
+				if tset.has(q):
+					(_world[q.y][q.x] as Tile).terrain = "alley"
+
+
 # Bresenham-ish line.  `stop_on_road` ends the line when it meets existing road.
 # Real roads (`terrain=="road"`) never overwrite installation interiors.
+# =============================================================================
+# Major roads (avenues) — the primary skeleton, slope-routed, 2 tiles wide.
+# Built AFTER the minor grid so avenues overwrite road on the skeleton lines.
+# =============================================================================
+
+const AVENUE_W: int = 2
+
+func _roads_major() -> void:
+	# Ring road around the urban core.  Core radius ≈ where the density field
+	# drops below the urban threshold (no rectangle exists in the radial model).
+	var reach: float = minf(_w, _h) * 0.5 * float(P["city_reach_frac"])
+	var core_r: int  = int(reach * (1.0 - float(P["u_urban"]))) + 3
+	var ring := Rect2i(_city.x - core_r, _city.y - core_r, core_r * 2, core_r * 2)
+	ring = ring.intersection(Rect2i(1, 1, _w - 2, _h - 2))
+	if ring.size.x > 4 and ring.size.y > 4:
+		_avenue_ring(ring)
+	# Radials from the city centre to the four map edges (slope-aware).
+	_draw_avenue(_city, Vector2i(_city.x, 0))
+	_draw_avenue(_city, Vector2i(_city.x, _h - 1))
+	_draw_avenue(_city, Vector2i(0, _city.y))
+	_draw_avenue(_city, Vector2i(_w - 1, _city.y))
+	# Spurs from each installation gate to the network.
+	for ins_obj in _installs:
+		_draw_avenue((ins_obj as Dictionary)["gate"], _city, true)
+
+
+# Stamp a `width`×`width` patch of avenue (overlapping patches form a wide road).
+func _stamp_avenue(x: int, y: int) -> void:
+	for dy in range(AVENUE_W):
+		for dx in range(AVENUE_W):
+			var tx: int = x + dx; var ty: int = y + dy
+			if tx < 0 or tx >= _w or ty < 0 or ty >= _h:
+				continue
+			if _protected[ty][tx]:
+				continue   # never carve through installation interiors
+			(_world[ty][tx] as Tile).terrain = "avenue"
+
+
+# Avenue along the four edges of a rectangle.
+func _avenue_ring(r: Rect2i) -> void:
+	for x in range(r.position.x, r.end.x):
+		_stamp_avenue(x, r.position.y); _stamp_avenue(x, r.end.y - 1)
+	for y in range(r.position.y, r.end.y):
+		_stamp_avenue(r.position.x, y); _stamp_avenue(r.end.x - 1, y)
+
+
+# Slope-aware avenue from a to b: steps toward b, but detours to the gentler
+# axis when the direct step is significantly steeper.
+func _draw_avenue(a: Vector2i, b: Vector2i, stop_on_road: bool = false) -> void:
+	var x: int = a.x; var y: int = a.y
+	var guard: int = 0
+	while (x != b.x or y != b.y) and guard < _w + _h:
+		guard += 1
+		if stop_on_road and guard > 3:
+			var here := _world[y][x] as Tile
+			if here.terrain in ["road", "avenue"]:
+				return
+		_stamp_avenue(x, y)
+		var dx: int = signi(b.x - x)
+		var dy: int = signi(b.y - y)
+		var primary_x: bool = abs(b.x - x) >= abs(b.y - y)
+		var nx: int = x + (dx if primary_x else 0)
+		var ny: int = y + (0 if primary_x else dy)
+		# If both axes are open, prefer the gentler-slope neighbour.
+		if dx != 0 and dy != 0:
+			var ax: int = x + (0 if primary_x else dx)
+			var ay: int = y + (dy if primary_x else 0)
+			if _slope(nx, ny) > _slope(ax, ay) + 0.4:
+				nx = ax; ny = ay
+		x = clampi(nx, 0, _w - 1)
+		y = clampi(ny, 0, _h - 1)
+	_stamp_avenue(b.x, b.y)
+
+
 func _draw_road(a: Vector2i, b: Vector2i, terrain: String,
 		_arterial: bool = false, stop_on_road: bool = false) -> void:
 	var x: int = a.x; var y: int = a.y
@@ -471,15 +559,14 @@ func _draw_road(a: Vector2i, b: Vector2i, terrain: String,
 			var t := _world[y][x] as Tile
 			# Don't pave through installation interiors (except the gate row).
 			if not _protected[y][x]:
-				if stop_on_road and t.terrain == "road":
+				if stop_on_road and t.terrain in ["road", "avenue"]:
 					return
 				# dirt only paints rural ground; road can cross most ground
 				if terrain == "dirt":
 					if t.terrain in ["open", "field", "forest"]:
 						t.terrain = "dirt"
-				else:
-					if t.terrain != "building" or true:
-						t.terrain = "road"
+				elif t.terrain != "avenue":      # never downgrade a major road
+					t.terrain = "road"
 		if x == b.x and y == b.y:
 			return
 		var e2: int = 2 * err
@@ -494,70 +581,124 @@ func _draw_road(a: Vector2i, b: Vector2i, terrain: String,
 # Phase C — fill each grid block as a coherent unit.  Block type is chosen from
 # the devlevel at the block centre: downtown (deep perimeter, tall), midtown
 # (shallow perimeter, mid height), or suburban (spaced detached houses).
+const _BDIRS: Array = [Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1)]
+
+# Phase 3/4 — blocks are flood-fill components of connected open developed
+# ground bounded by roads/avenues.  Each is filled by its devlevel + shape.
 func _buildings_blocks() -> void:
-	if _vlines.size() < 2 or _hlines.size() < 2:
-		return
-	for j in range(_hlines.size() - 1):
-		var y0: int = (_hlines[j] as Vector2i).x + (_hlines[j] as Vector2i).y
-		var y1: int = (_hlines[j + 1] as Vector2i).x - 1
-		if y1 < y0: continue
-		for i in range(_vlines.size() - 1):
-			var x0: int = (_vlines[i] as Vector2i).x + (_vlines[i] as Vector2i).y
-			var x1: int = (_vlines[i + 1] as Vector2i).x - 1
-			if x1 < x0: continue
-			_fill_block(x0, y0, x1, y1)
+	for blk in _flood_blocks():
+		_fill_component(blk)
 
 
-func _fill_block(x0: int, y0: int, x1: int, y1: int) -> void:
-	# Classify by the block centre tile.
-	var cx: int = (x0 + x1) / 2
-	var cy: int = (y0 + y1) / 2
-	if cx < 0 or cx >= _w or cy < 0 or cy >= _h: return
-	if not _developed[cy][cx] or _protected[cy][cx]: return   # rural / installation block
+# Connected "open" developed (non-installation) tiles → block components.
+# Each: {tiles: Array[Vector2i], set: Dictionary, centroid: Vector2i}.
+func _flood_blocks() -> Array:
+	var blocks: Array = []
+	var seen: Array = []
+	for y in range(_h):
+		var row: Array = []
+		for _x in range(_w): row.append(false)
+		seen.append(row)
+	for y in range(_h):
+		for x in range(_w):
+			if seen[y][x] or not _developed[y][x] or _protected[y][x]:
+				continue
+			if (_world[y][x] as Tile).terrain != "open":
+				continue
+			var tiles: Array = []
+			var tset: Dictionary = {}
+			var sx := 0; var sy := 0
+			var stack: Array = [Vector2i(x, y)]
+			while not stack.is_empty():
+				var p := stack.pop_back() as Vector2i
+				if p.x < 0 or p.x >= _w or p.y < 0 or p.y >= _h: continue
+				if seen[p.y][p.x]: continue
+				if not _developed[p.y][p.x] or _protected[p.y][p.x]: continue
+				if (_world[p.y][p.x] as Tile).terrain != "open": continue
+				seen[p.y][p.x] = true
+				tiles.append(p); tset[p] = true; sx += p.x; sy += p.y
+				stack.append(Vector2i(p.x+1,p.y)); stack.append(Vector2i(p.x-1,p.y))
+				stack.append(Vector2i(p.x,p.y+1)); stack.append(Vector2i(p.x,p.y-1))
+			if tiles.size() >= 2:
+				blocks.append({"tiles": tiles, "set": tset,
+					"centroid": Vector2i(sx / tiles.size(), sy / tiles.size())})
+	return blocks
 
-	var lvl: float = _devlevel[cy][cx]
+
+func _fill_component(blk: Dictionary) -> void:
+	var c := blk["centroid"] as Vector2i
+	var lvl: float = _devlevel[c.y][c.x]
 	if lvl >= float(P["downtown_level"]):
-		_fill_perimeter(x0, y0, x1, y1, int(P["downtown_depth"]),
-			2, float(P["downtown_two_story_p"]))
+		_fill_comp_perimeter(blk, int(P["downtown_depth"]), 2, float(P["downtown_two_story_p"]))
 	elif lvl >= float(P["mid_level"]):
-		_fill_perimeter(x0, y0, x1, y1, int(P["mid_depth"]),
-			1, float(P["mid_two_story_p"]))
+		_fill_comp_perimeter(blk, int(P["mid_depth"]), 1, float(P["mid_two_story_p"]))
 	else:
-		_fill_suburban_block(x0, y0, x1, y1)
+		_fill_comp_suburban(blk)
 
 
-# Ring of buildings `depth` tiles thick around the block edge; interior left as
-# open courtyard.  Small blocks (≤ 2·depth) fill solid.  stories = base (+1 by p).
-func _fill_perimeter(x0: int, y0: int, x1: int, y1: int,
-		depth: int, base_story: int, two_p: float) -> void:
-	for y in range(y0, y1 + 1):
-		for x in range(x0, x1 + 1):
-			var edge: int = mini(mini(x - x0, x1 - x), mini(y - y0, y1 - y))
-			if edge >= depth:
-				continue   # interior courtyard
-			_stamp_block_building(x, y, base_story, two_p)
+# Perimeter buildings (within `depth` of the block edge) + interior courtyard,
+# then a punched doorway so the courtyard connects to the street.
+func _fill_comp_perimeter(blk: Dictionary, depth: int, base_story: int, two_p: float) -> void:
+	var tset := blk["set"] as Dictionary
+	for p_obj in blk["tiles"]:
+		var p := p_obj as Vector2i
+		if _is_perimeter(p, tset, depth):
+			_stamp_block_building(p.x, p.y, base_story, two_p)
+	_punch_doorway(blk, depth)
 
 
-# Detached houses spaced along the block's outer ring; interior stays lawn (open).
-func _fill_suburban_block(x0: int, y0: int, x1: int, y1: int) -> void:
+# True if any tile within Chebyshev `depth` lies outside the block (road/edge).
+func _is_perimeter(p: Vector2i, tset: Dictionary, depth: int) -> bool:
+	for dy in range(-depth, depth + 1):
+		for dx in range(-depth, depth + 1):
+			if not tset.has(Vector2i(p.x + dx, p.y + dy)):
+				return true
+	return false
+
+
+# Clear a straight passage from a road-fronting edge tile inward so the interior
+# courtyard isn't sealed.
+func _punch_doorway(blk: Dictionary, depth: int) -> void:
+	var tset := blk["set"] as Dictionary
+	for p_obj in blk["tiles"]:
+		var p := p_obj as Vector2i
+		for d in _BDIRS:
+			var n: Vector2i = p + (d as Vector2i)
+			if n.x < 0 or n.x >= _w or n.y < 0 or n.y >= _h: continue
+			var nt: String = (_world[n.y][n.x] as Tile).terrain
+			if nt == "road" or nt == "avenue":
+				var inward: Vector2i = -(d as Vector2i)
+				for k in range(depth + 1):
+					var q: Vector2i = p + inward * k
+					if tset.has(q):
+						(_world[q.y][q.x] as Tile).terrain = "open"
+				return
+
+
+# Detached houses on block tiles fronting a road, with yard gaps (probability +
+# skip-if-neighbour-built keeps them spaced).
+func _fill_comp_suburban(blk: Dictionary) -> void:
 	var hp: float = float(P["sub_house_p"])
-	# Walk the four edges, placing 1–2-tile houses with a yard gap between them.
-	_house_run(x0, y0, 1, 0, x1 - x0 + 1, hp)   # top edge → east
-	_house_run(x0, y1, 1, 0, x1 - x0 + 1, hp)   # bottom edge → east
-	_house_run(x0, y0, 0, 1, y1 - y0 + 1, hp)   # left edge → south
-	_house_run(x1, y0, 0, 1, y1 - y0 + 1, hp)   # right edge → south
-
-
-func _house_run(sx: int, sy: int, ax: int, ay: int, length: int, hp: float) -> void:
-	var pos: int = 0
-	while pos < length:
-		if randf() > hp:
-			pos += 1
+	for p_obj in blk["tiles"]:
+		var p := p_obj as Vector2i
+		var fronts := false
+		for d in _BDIRS:
+			var n: Vector2i = p + (d as Vector2i)
+			if n.x >= 0 and n.x < _w and n.y >= 0 and n.y < _h:
+				var nt: String = (_world[n.y][n.x] as Tile).terrain
+				if nt == "road" or nt == "avenue":
+					fronts = true; break
+		if not fronts:
 			continue
-		var hw: int = randi_range(1, 2)
-		for k in range(hw):
-			_stamp_block_building(sx + (pos + k) * ax, sy + (pos + k) * ay, 1, 0.10)
-		pos += hw + 1   # advance past the house plus a one-tile yard gap
+		# Yard gap: skip if an orthogonal neighbour is already a house.
+		var crowded := false
+		for d in _BDIRS:
+			var n2: Vector2i = p + (d as Vector2i)
+			if n2.x >= 0 and n2.x < _w and n2.y >= 0 and n2.y < _h \
+					and (_world[n2.y][n2.x] as Tile).terrain == "building":
+				crowded = true; break
+		if not crowded and randf() < hp:
+			_stamp_block_building(p.x, p.y, 1, 0.10)
 
 
 # Stamp a building tile only on developed, open, non-installation ground.
@@ -787,6 +928,118 @@ func _fill_rect(bx: int, by_: int, bw: int, bh: int, terrain: String) -> void:
 		for dx in range(bw):
 			if _in_bounds(bx + dx, by_ + dy, _world):
 				(_world[by_ + dy][bx + dx] as Tile).terrain = terrain
+
+
+# ---- Civic buildings ---------------------------------------------------------
+
+# Place neutral civic landmarks across the developed area (and rural churches).
+# Each claims a footprint within a suitable grid block (by devlevel) and is
+# spread out via a minimum-separation rule.
+func _place_civic_buildings() -> void:
+	var blocks := _collect_blocks()
+	blocks.shuffle()
+	var centers: Array = []   # placed civic centres (Vector2i) for separation
+
+	# Town hall — 1, downtown core, prefer the most central/dense block.
+	_place_civic_block(blocks, "town_hall", 4, 4, 0.55, 1.0, centers, 0, true)
+	# Police station — 1, midtown.
+	_place_civic_block(blocks, "police", 3, 3, 0.28, 0.80, centers, 0, false)
+	# Clinics — 1-2, residential.
+	for _i in range(randi_range(1, 2)):
+		_place_civic_block(blocks, "clinic", 3, 3, 0.05, 0.50, centers, 16, false)
+	# Churches — 2-3, residential, well separated.
+	for _i in range(randi_range(2, 3)):
+		_place_civic_block(blocks, "church", 5, 6, 0.05, 0.55, centers, 26, false)
+	# Rural churches — 1-2 standalone in the countryside.
+	_place_rural_churches(randi_range(1, 2), centers)
+
+
+# Interior rects of every developed grid block.
+func _collect_blocks() -> Array:
+	var rects: Array = []
+	for blk in _flood_blocks():
+		var mnx := _w; var mny := _h; var mxx := 0; var mxy := 0
+		for p_obj in blk["tiles"]:
+			var p := p_obj as Vector2i
+			mnx = mini(mnx, p.x); mny = mini(mny, p.y)
+			mxx = maxi(mxx, p.x); mxy = maxi(mxy, p.y)
+		rects.append(Rect2i(mnx, mny, mxx - mnx + 1, mxy - mny + 1))
+	return rects
+
+
+# Find the best qualifying block for a civic building and stamp it.
+func _place_civic_block(blocks: Array, kind: String, fw: int, fh: int,
+		dl_min: float, dl_max: float, centers: Array, min_sep: int,
+		prefer_downtown: bool) -> bool:
+	var best: int        = -1
+	var best_score: float = -INF
+	for idx in range(blocks.size()):
+		var r := blocks[idx] as Rect2i
+		if r.size.x < fw or r.size.y < fh: continue
+		var ccx: int = r.position.x + r.size.x / 2
+		var ccy: int = r.position.y + r.size.y / 2
+		var dl: float = _devlevel[ccy][ccx]
+		if dl < dl_min or dl > dl_max: continue
+		var bx: int = r.position.x + (r.size.x - fw) / 2
+		var by_: int = r.position.y + (r.size.y - fh) / 2
+		if not _is_flat_patch(bx, by_, fw, fh, float(P["install_flat_tol"])): continue
+		var ok := true
+		for c_obj in centers:
+			var c := c_obj as Vector2i
+			if abs(ccx - c.x) + abs(ccy - c.y) < min_sep: ok = false; break
+		if not ok: continue
+		var score: float = dl if prefer_downtown else randf()
+		if score > best_score:
+			best_score = score; best = idx
+	if best < 0:
+		return false
+	var r := blocks[best] as Rect2i
+	var bx: int = r.position.x + (r.size.x - fw) / 2
+	var by_: int = r.position.y + (r.size.y - fh) / 2
+	_stamp_civic(bx, by_, fw, fh, kind)
+	centers.append(Vector2i(r.position.x + r.size.x / 2, r.position.y + r.size.y / 2))
+	blocks.remove_at(best)
+	return true
+
+
+# Standalone rural churches on flat open/field ground.
+func _place_rural_churches(count: int, centers: Array) -> void:
+	var placed: int = 0
+	for _a in range(count * 50):
+		if placed >= count: break
+		var rx: int = randi_range(5, _w - 8)
+		var ry: int = randi_range(5, _h - 8)
+		if _zones[ry][rx] != Z_RURAL or _protected[ry][rx]: continue
+		if not _is_flat_patch(rx, ry, 5, 6, float(P["install_flat_tol"])): continue
+		var ok := true
+		for c_obj in centers:
+			var c := c_obj as Vector2i
+			if abs(rx - c.x) + abs(ry - c.y) < 24: ok = false; break
+		if not ok: continue
+		if not _civic_footprint_clear(rx, ry, 5, 6): continue
+		_stamp_civic(rx, ry, 5, 6, "church")
+		centers.append(Vector2i(rx + 2, ry + 3)); placed += 1
+
+
+# True if a footprint is entirely open/field rural ground (no roads/structures).
+func _civic_footprint_clear(bx: int, by_: int, fw: int, fh: int) -> bool:
+	for dy in range(fh):
+		for dx in range(fw):
+			var tx: int = bx + dx; var ty: int = by_ + dy
+			if not _in_bounds(tx, ty, _world): return false
+			if (_world[ty][tx] as Tile).terrain not in ["open", "field"]: return false
+	return true
+
+
+# Stamp civic terrain over a footprint, preserving roads.
+func _stamp_civic(bx: int, by_: int, fw: int, fh: int, kind: String) -> void:
+	for dy in range(fh):
+		for dx in range(fw):
+			var tx: int = bx + dx; var ty: int = by_ + dy
+			if not _in_bounds(tx, ty, _world): continue
+			var t := _world[ty][tx] as Tile
+			if t.terrain in ["open", "field", "concrete"]:
+				t.terrain = kind
 
 
 # ---- Terrain awareness -------------------------------------------------------

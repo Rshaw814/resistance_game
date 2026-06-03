@@ -188,10 +188,12 @@ func _toggle_map_viewer() -> void:
 	if is_instance_valid(_map_viewer):
 		_map_viewer.queue_free()
 		_map_viewer = null
-		# Restore simulation if it was running
-		SimulationRunner.unpause()
-	else:
+		# Back to the default (paused) state on exit.
 		SimulationRunner.pause()
+	else:
+		# Keep the simulation LIVE while previewing so guards/civilians move and
+		# you can watch the world behave from the fly-camera.
+		SimulationRunner.unpause()
 		if _tactical:
 			_set_tactical(false)
 		_map_viewer = MapViewerMode.new()

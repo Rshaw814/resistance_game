@@ -20,7 +20,8 @@ func _init(gx: int, gy: int, t: String = "open") -> void:
 func is_passable() -> bool:
 	return terrain not in ["building", "wall", "armory", "barracks", "prison",
 		"fence", "watchtower", "warehouse", "container",
-		"radio_mast", "silo"]
+		"radio_mast", "silo",
+		"town_hall", "church", "police", "clinic"]
 
 func los_opacity() -> float:
 	return Constants.LOS_OPACITY.get(terrain, 0.0)

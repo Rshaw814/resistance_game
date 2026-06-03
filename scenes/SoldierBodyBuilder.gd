@@ -14,7 +14,8 @@ class_name SoldierBodyBuilder
 ##
 ## body_scale: uniform multiplier — commanders use 1.15, regulars 1.0.
 
-static func build(mat: StandardMaterial3D, body_scale: float = 1.0) -> Node3D:
+static func build(mat: StandardMaterial3D, body_scale: float = 1.0,
+		with_weapon: bool = true) -> Node3D:
 	var root := Node3D.new()
 	root.name = "SoldierBody"
 
@@ -65,13 +66,15 @@ static func build(mat: StandardMaterial3D, body_scale: float = 1.0) -> Node3D:
 		root.add_child(leg)
 
 	# ── Rifle prop (held in front of body, pointing in body's -Z forward) ────
-	var rifle         := RifleMeshBuilder.build()
-	# Position: right-hand side, at arm/hand level, slightly in front.
-	# Rotation Y=PI flips +Z barrel to point in -Z (character's forward).
-	rifle.position    = Vector3(0.18, -0.04, -0.14)
-	rifle.rotation    = Vector3(0.0, PI, 0.0)
-	rifle.scale       = Vector3(0.82, 0.82, 0.82)
-	root.add_child(rifle)
+	# Civilians and other unarmed figures pass with_weapon = false.
+	if with_weapon:
+		var rifle         := RifleMeshBuilder.build()
+		# Position: right-hand side, at arm/hand level, slightly in front.
+		# Rotation Y=PI flips +Z barrel to point in -Z (character's forward).
+		rifle.position    = Vector3(0.18, -0.04, -0.14)
+		rifle.rotation    = Vector3(0.0, PI, 0.0)
+		rifle.scale       = Vector3(0.82, 0.82, 0.82)
+		root.add_child(rifle)
 
 	if body_scale != 1.0:
 		root.scale = Vector3(body_scale, body_scale, body_scale)

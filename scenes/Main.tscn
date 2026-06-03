@@ -1,4 +1,4 @@
-[gd_scene load_steps=9 format=3 uid="uid://main"]
+[gd_scene load_steps=11 format=3 uid="uid://main"]
 
 [ext_resource type="Script" path="res://scenes/Main.gd" id="1_main"]
 [ext_resource type="Script" path="res://scenes/DebugUI.gd" id="2_debug"]
@@ -6,6 +6,8 @@
 [ext_resource type="Script" path="res://scenes/Player3D.gd" id="4_player"]
 [ext_resource type="Script" path="res://scenes/PatrolManager3D.gd" id="5_patrol"]
 [ext_resource type="Script" path="res://scenes/NavManager.gd" id="6_nav"]
+[ext_resource type="Script" path="res://scenes/CivilianManager3D.gd" id="7_civ"]
+[ext_resource type="Script" path="res://scenes/DayNightCycle.gd" id="8_day"]
 
 [sub_resource type="Environment" id="Env_1"]
 background_mode = 1
@@ -39,6 +41,12 @@ script = ExtResource("5_patrol")
 
 [node name="NavManager" type="Node" parent="."]
 script = ExtResource("6_nav")
+
+[node name="CivilianManager3D" type="Node3D" parent="."]
+script = ExtResource("7_civ")
+
+[node name="DayNightCycle" type="Node" parent="."]
+script = ExtResource("8_day")
 
 [node name="StrategicCamera" type="Camera3D" parent="."]
 current = true

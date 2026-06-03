@@ -5,6 +5,8 @@ const TS: float = Constants.TILE_SIZE
 var _mats:       Dictionary = {}
 var _roofs:      Array      = []  # [{node: MeshInstance3D, tiles: Array[Vector2i]}]
 var _intel_item: MeshInstance3D = null
+var _street_lights: Array   = []  # [{light: OmniLight3D, mat: StandardMaterial3D}]
+var _lights_on:  bool       = false
 
 # Set before rendering each building cluster or terrain tile so all leaf
 # geometry functions (_make_wall_box, _make_slab_piece, _make_box) automatically
@@ -24,19 +26,28 @@ const _STRUCTURE_TERRAINS: Dictionary = {
 	"building": true, "wall": true, "armory": true, "barracks": true,
 	"prison": true, "warehouse": true, "container": true, "fence": true,
 	"watchtower": true, "silo": true, "radio_mast": true,
+	"town_hall": true, "church": true, "police": true, "clinic": true,
 }
 
 # ---- Lifecycle ---------------------------------------------------------------
 
 func _ready() -> void:
 	_build_materials()
+	GameWorld.world_3d = self   # expose to civilians/others for ground-height queries
 	GameWorld.world_generated.connect(_rebuild)
 	if not GameWorld.world.is_empty():
 		_rebuild()
 
+
+## Public: smoothed ground surface height (metres) at a tile centre — the same
+## surface the rendered terrain mesh uses.  For agents that need to sit on it.
+func ground_surface_y(gx: int, gy: int) -> float:
+	return _ground_y(gx, gy)
+
 func _rebuild() -> void:
 	_roofs.clear()
 	_intel_item = null
+	_street_lights.clear()
 	for child in get_children():
 		child.queue_free()
 	_compute_corner_heights()   # must run first — everything else reads it
@@ -44,6 +55,7 @@ func _rebuild() -> void:
 	_make_terrain_mesh()
 	_make_escape_zone()
 	_make_tiles()
+	_make_street_lights()
 
 func _process(_delta: float) -> void:
 	if GameWorld.player == null:
@@ -229,6 +241,8 @@ const _GROUND_UNDER: Dictionary = {
 	"watchtower": "open",     "silo":       "dirt",
 	"radio_mast": "open",     "sandbag":    "open",
 	"rubble":     "open",     "forest":     "open",
+	"town_hall":  "open",     "church":     "open",
+	"police":     "open",     "clinic":     "open",
 }
 
 func _ground_color(terrain: String) -> Color:
@@ -345,7 +359,8 @@ func _make_tiles() -> void:
 					else:
 						_make_house(cl.tx, cl.ty, cl.w, cl.h)
 					_terrain_y = 0.0
-			elif tile.terrain in ["armory", "barracks", "prison", "warehouse"]:
+			elif tile.terrain in ["armory", "barracks", "prison", "warehouse",
+					"town_hall", "church", "police", "clinic"]:
 				var k = _key(tile.x, tile.y)
 				if not visited.has(k):
 					var cl = _find_cluster_typed(tile.x, tile.y, tile.terrain, visited)
@@ -355,6 +370,10 @@ func _make_tiles() -> void:
 						"barracks":  _make_barracks(cl.tx, cl.ty, cl.w, cl.h)
 						"prison":    _make_prison(cl.tx, cl.ty, cl.w, cl.h)
 						"warehouse": _make_warehouse(cl.tx, cl.ty, cl.w, cl.h)
+						"town_hall": _make_civic(cl.tx, cl.ty, cl.w, cl.h, "town_hall")
+						"police":    _make_civic(cl.tx, cl.ty, cl.w, cl.h, "police")
+						"clinic":    _make_civic(cl.tx, cl.ty, cl.w, cl.h, "clinic")
+						"church":    _make_church(cl.tx, cl.ty, cl.w, cl.h)
 					_terrain_y = 0.0
 			else:
 				_make_terrain_tile(tile)
@@ -508,7 +527,7 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 
 func _pick_door_dir(tx: int, ty: int, w: int, h: int) -> int:
 	var walkable = {"open": true, "road": true, "alley": true, "market": true,
-		"concrete": true, "dirt": true, "field": true}
+		"concrete": true, "dirt": true, "field": true, "avenue": true}
 	var open_dirs: Array = []
 
 	if ty > 0:
@@ -854,6 +873,84 @@ func _make_trees(tx: int, ty: int, cx: float, cz: float) -> void:
 		add_child(foliage)
 
 # ---- Escape zone marker ------------------------------------------------------
+
+# ---- Street lights -----------------------------------------------------------
+# Lamp posts on a coarse grid over road tiles.  Lights start OFF and are toggled
+# on at night by DayNightCycle via set_lights_on().
+
+const LAMP_SPACING: int   = 7      # tiles between lamps along the grid
+const LAMP_CAP:     int   = 200    # hard cap (omni-light budget)
+const LAMP_HEIGHT:  float = 4.2
+const LAMP_ENERGY:  float = 2.2
+const LAMP_RANGE:   float = 9.0
+const LAMP_COLOR:   Color = Color(1.0, 0.85, 0.55)   # warm sodium glow
+
+func _make_street_lights() -> void:
+	var placed: int = 0
+	for ty in range(0, GameWorld.height, LAMP_SPACING):
+		for tx in range(0, GameWorld.width, LAMP_SPACING):
+			if placed >= LAMP_CAP:
+				_lights_on = false
+				return
+			var t := _tile_at(tx, ty)
+			if t == null or t.terrain != "road":
+				continue
+			_make_lamp(tx, ty)
+			placed += 1
+	_lights_on = false
+
+
+func _make_lamp(tx: int, ty: int) -> void:
+	var cx: float = tx * TS + TS * 0.5
+	var cz: float = ty * TS + TS * 0.5
+	var gy: float = _ground_y(tx, ty)
+
+	# Pole (visual only — no collision, so it never blocks pathing).
+	var pole_mat := StandardMaterial3D.new()
+	pole_mat.albedo_color = Color(0.18, 0.18, 0.20)
+	pole_mat.roughness    = 0.7
+	var pole := MeshInstance3D.new()
+	var pm   := CylinderMesh.new()
+	pm.top_radius = 0.08; pm.bottom_radius = 0.10; pm.height = LAMP_HEIGHT
+	pm.material   = pole_mat
+	pole.mesh     = pm
+	pole.position = Vector3(cx, gy + LAMP_HEIGHT * 0.5, cz)
+	add_child(pole)
+
+	# Lamp head (emissive so it reads as glowing when on).
+	var head_mat := StandardMaterial3D.new()
+	head_mat.albedo_color     = LAMP_COLOR
+	head_mat.emission_enabled = true
+	head_mat.emission         = LAMP_COLOR
+	head_mat.emission_energy_multiplier = 0.0   # off by day
+	var head := MeshInstance3D.new()
+	var hm   := BoxMesh.new()
+	hm.size      = Vector3(0.5, 0.22, 0.5)
+	hm.material  = head_mat
+	head.mesh    = hm
+	head.position = Vector3(cx, gy + LAMP_HEIGHT, cz)
+	add_child(head)
+
+	# Omni light (starts off).
+	var light := OmniLight3D.new()
+	light.omni_range       = LAMP_RANGE
+	light.light_color      = LAMP_COLOR
+	light.light_energy     = 0.0
+	light.position         = Vector3(cx, gy + LAMP_HEIGHT - 0.2, cz)
+	add_child(light)
+
+	_street_lights.append({"light": light, "mat": head_mat})
+
+
+## Toggle all street lights (called by DayNightCycle on the day↔night flip).
+func set_lights_on(on: bool) -> void:
+	if on == _lights_on:
+		return
+	_lights_on = on
+	for l in _street_lights:
+		(l["light"] as OmniLight3D).light_energy = LAMP_ENERGY if on else 0.0
+		(l["mat"] as StandardMaterial3D).emission_energy_multiplier = 2.5 if on else 0.0
+
 
 func _make_escape_zone() -> void:
 	var mat = StandardMaterial3D.new()
@@ -1383,6 +1480,156 @@ func _add_windows(wx: float, wz: float, wall_len: float, wall_h: float,
 			fr.position = Vector3(wx + sign(wx) * protrude * 0.5, win_cy, wz + along_off)
 		add_child(fr)
 
+# ---- Civic buildings ---------------------------------------------------------
+
+# Simple civic box building (town_hall / police / clinic).  Walls + flat roof +
+# one signature element per type.  No interior detail yet.
+func _make_civic(tx: int, ty: int, w: int, h: int, kind: String) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.36
+	var wh: float = 4.2
+	if kind == "town_hall": wh = 5.6   # civic landmark — taller
+	elif kind == "clinic":  wh = 3.6
+	var mat     := _mats[kind] as StandardMaterial3D
+	var roofmat := _mats.get(kind + "_roof", mat) as StandardMaterial3D
+
+	# Walls — door on the south face.
+	_house_wall(cx,                 cz - hd + wt * 0.5, wh, wt, bw, true,  false, 1.8, 2.4, mat)
+	_house_wall(cx,                 cz + hd - wt * 0.5, wh, wt, bw, true,  true,  1.8, 2.4, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,                 wh, wt, bd, false, false, 1.8, 2.4, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,                 wh, wt, bd, false, false, 1.8, 2.4, mat)
+
+	# Interior floor.
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = roofmat
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+
+	# Flat roof.
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.20, bd + 0.05)
+	rmesh.material = roofmat
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, wh + 0.10 + _terrain_y, cz)
+	add_child(ri)
+
+	# Signature element.
+	match kind:
+		"town_hall":
+			# Shallow dome on the roof.
+			var dome = MeshInstance3D.new()
+			var dm   = SphereMesh.new()
+			dm.radius = minf(bw, bd) * 0.22
+			dm.height = dm.radius * 1.4
+			dm.material = roofmat
+			dome.mesh = dm
+			dome.position = Vector3(cx, wh + 0.20 + dm.height * 0.5 + _terrain_y, cz)
+			add_child(dome)
+		"clinic":
+			# Red cross flat on the roof.
+			var cross_mat := _mats["cross_red"] as StandardMaterial3D
+			var cross_y: float = wh + 0.22 + _terrain_y
+			for bar in [Vector3(1.4, 0.10, 0.45), Vector3(0.45, 0.10, 1.4)]:
+				var cmi = MeshInstance3D.new()
+				var cbm = BoxMesh.new()
+				cbm.size     = bar
+				cbm.material = cross_mat
+				cmi.mesh     = cbm
+				cmi.position = Vector3(cx, cross_y, cz)
+				add_child(cmi)
+
+	_place_interior_lights(cx, cz, bw, bd, wh - 0.5, 0.9, Color(0.9, 0.92, 1.0))
+
+
+# Church — cream nave plus a tall bell tower with a REACHABLE belfry platform
+# (a strategic vantage point higher than ordinary buildings) and a spire above.
+func _make_church(tx: int, ty: int, w: int, h: int) -> void:
+	var cx  = (tx + w * 0.5) * TS
+	var cz  = (ty + h * 0.5) * TS
+	var bw  = w * TS - 0.08
+	var bd  = h * TS - 0.08
+	var hw  = bw * 0.5
+	var hd  = bd * 0.5
+	var wt  = 0.36
+	var nave_h: float = 5.0
+	var mat     := _mats["church"] as StandardMaterial3D
+	var roofmat := _mats["church_roof"] as StandardMaterial3D
+
+	# --- Nave (main hall) — door on the south face. ---
+	_house_wall(cx,                 cz + hd - wt * 0.5, nave_h, wt, bw, true,  true,  2.0, 2.8, mat)
+	_house_wall(cx + hw - wt * 0.5, cz,                 nave_h, wt, bd, false, false, 2.0, 2.8, mat)
+	_house_wall(cx - hw + wt * 0.5, cz,                 nave_h, wt, bd, false, false, 2.0, 2.8, mat)
+	var fi    = MeshInstance3D.new()
+	var fmesh = PlaneMesh.new()
+	fmesh.size     = Vector2(bw - wt * 2.0, bd - wt * 2.0)
+	fmesh.material = roofmat
+	fi.mesh     = fmesh
+	fi.position = Vector3(cx, 0.02 + _terrain_y, cz)
+	add_child(fi)
+	# Nave roof.
+	var ri    = MeshInstance3D.new()
+	var rmesh = BoxMesh.new()
+	rmesh.size     = Vector3(bw + 0.05, 0.18, bd + 0.05)
+	rmesh.material = roofmat
+	ri.mesh     = rmesh
+	ri.position = Vector3(cx, nave_h + 0.09 + _terrain_y, cz)
+	add_child(ri)
+
+	# --- Bell tower at the north end. ---
+	var tower_s: float = minf(bw, 3.0 * TS) * 0.9      # tower footprint side
+	var tcx: float = cx
+	var tcz: float = cz - hd + tower_s * 0.5 + wt
+	var belfry_y: float = 10.0                         # platform top — above most buildings
+	var thw: float = tower_s * 0.5
+
+	# Tower walls (north wall of nave doubles as tower back).
+	_make_wall_box(tcx,        belfry_y * 0.5 + _terrain_y, tcz - thw, tower_s, belfry_y, wt, mat)  # north
+	_make_wall_box(tcx,        belfry_y * 0.5 + _terrain_y, tcz + thw, tower_s, belfry_y, wt, mat)  # south
+	_make_wall_box(tcx - thw,  belfry_y * 0.5 + _terrain_y, tcz, wt, belfry_y, tower_s, mat)        # west
+	_make_wall_box(tcx + thw,  belfry_y * 0.5 + _terrain_y, tcz, wt, belfry_y, tower_s, mat)        # east
+
+	# Belfry platform slab (walkable, nav source).
+	_make_slab_piece(tcx, tcz, tower_s, tower_s, belfry_y + _terrain_y + 0.12, 0.24, roofmat)
+	# Low parapet around the belfry (waist height, open above = vantage).
+	var par_h: float = 0.9
+	var par_y: float = belfry_y + 0.24 + par_h * 0.5 + _terrain_y
+	_make_wall_box(tcx,       par_y, tcz - thw, tower_s, par_h, 0.16, mat)
+	_make_wall_box(tcx,       par_y, tcz + thw, tower_s, par_h, 0.16, mat)
+	_make_wall_box(tcx - thw, par_y, tcz, 0.16, par_h, tower_s, mat)
+	_make_wall_box(tcx + thw, par_y, tcz, 0.16, par_h, tower_s, mat)
+
+	# Spire — square pyramid above the belfry (visual landmark).
+	var spire = MeshInstance3D.new()
+	var sm    = CylinderMesh.new()
+	sm.top_radius      = 0.0
+	sm.bottom_radius   = tower_s * 0.72
+	sm.height          = 4.5
+	sm.radial_segments = 4
+	sm.material        = roofmat
+	spire.mesh     = sm
+	spire.rotation.y = deg_to_rad(45.0)
+	spire.position = Vector3(tcx, belfry_y + 0.24 + par_h + sm.height * 0.5 + _terrain_y, tcz)
+	add_child(spire)
+
+	# --- Reachable stair: ground → belfry, inside the tower. ---
+	var st_run: float = tower_s - wt - 0.6
+	var st_x:   float = tcx
+	var st_z_bottom: float = tcz + thw - wt - 0.4
+	_make_staircase(Vector3(st_x, _terrain_y, st_z_bottom), belfry_y, st_run,
+		minf(tower_s - wt * 2.0, 1.6), 0.0)
+
+	_place_interior_lights(cx, cz, bw, bd, nave_h - 0.5, 0.9, Color(1.0, 0.92, 0.78))
+
+
 # ---- Staircase ---------------------------------------------------------------
 # A single solid ramp (StaticBody3D + tilted BoxShape) for player traversal.
 # bottom_pos: 3D world position of the lower end centre (at ground level).
@@ -1652,6 +1899,18 @@ func _build_materials() -> void:
 		# Distinct site structures
 		"radio_mast":     Color(0.52, 0.52, 0.58),   # galvanised steel lattice
 		"silo":           Color(0.70, 0.67, 0.58),   # weathered corrugated metal
+		# Civic buildings
+		"town_hall":      Color(0.58, 0.55, 0.49),   # pale civic stone
+		"town_hall_roof": Color(0.40, 0.38, 0.34),
+		"church":         Color(0.80, 0.76, 0.66),   # cream plaster
+		"church_roof":    Color(0.34, 0.26, 0.20),   # dark timber spire
+		"police":         Color(0.28, 0.34, 0.46),   # blue-grey
+		"police_roof":    Color(0.18, 0.22, 0.30),
+		"clinic":         Color(0.82, 0.84, 0.85),   # clean white
+		"clinic_roof":    Color(0.62, 0.64, 0.66),
+		"cross_red":      Color(0.85, 0.15, 0.12),   # clinic cross
+		# Major road — darker, wider asphalt than minor roads
+		"avenue":         Color(0.20, 0.19, 0.18),
 	}
 	for key in palette:
 		var mat = StandardMaterial3D.new()

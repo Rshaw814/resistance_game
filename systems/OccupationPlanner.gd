@@ -212,7 +212,7 @@ const PALETTES: Dictionary = {
 # its command post — essential on dense developed maps where open land is scarce.
 const STAMPABLE: Dictionary = {
 	"open": true, "field": true, "concrete": true, "forest": true,
-	"building": true, "alley": true, "road": true,
+	"building": true, "alley": true, "road": true, "avenue": true,
 }
 
 # Minimum Manhattan separation between any two placed site centres.
@@ -225,6 +225,7 @@ const MIN_SITE_SEP: int = 8
 
 var _placed_centers: Array  = []   # Array[Vector2i]
 var _cmd_center:     Vector2i = Vector2i(-1, -1)
+var _reachable:      Dictionary = {}   # player-start reachable tiles (connectivity gate)
 
 
 # =============================================================================
@@ -232,9 +233,10 @@ var _cmd_center:     Vector2i = Vector2i(-1, -1)
 # =============================================================================
 
 func place(world: Array, out_patrols: Array, out_buildings: Array,
-		archetype: String, w: int, h: int) -> void:
+		archetype: String, w: int, h: int, reachable: Dictionary = {}) -> void:
 	_placed_centers.clear()
 	_cmd_center = Vector2i(-1, -1)
+	_reachable  = reachable
 
 	# Mission type is always "overtake" — the specific objectives are
 	# determined by which sites get stamped this run.
@@ -270,6 +272,10 @@ func place(world: Array, out_patrols: Array, out_buildings: Array,
 
 		var center := Vector2i(pos.x + bw / 2, pos.y + bh / 2)
 		var access := Vector2i(pos.x + bw / 2, pos.y + bh)
+
+		# Connectivity — if the access tile is walled off, carve a short corridor
+		# to the reachable component instead of rejecting the site.
+		_ensure_reachable(world, access)
 
 		if site_name == "command_center":
 			_register_command_center(pos.x, pos.y, bw, bh)
@@ -589,3 +595,64 @@ func _register_command_center(bx: int, by: int, bw: int, bh: int) -> void:
 func _in_bounds(x: int, y: int, world: Array) -> bool:
 	return y >= 0 and y < world.size() \
 		and x >= 0 and x < (world[y] as Array).size()
+
+
+const _CARVE_DIRS: Array = [Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1)]
+
+# Guarantee `access` connects to the player-reachable component. If it doesn't,
+# BFS (through walls) to the nearest reachable tile, punch the impassable tiles
+# along that route open, then fold the newly-connected pocket into _reachable.
+func _ensure_reachable(world: Array, access: Vector2i) -> void:
+	if _reachable.is_empty() or _reachable.has(access):
+		return
+
+	# Find the nearest reachable tile, searching through everything.
+	var came: Dictionary = {access: access}
+	var q: Array = [access]
+	var head: int = 0
+	var target := Vector2i(-1, -1)
+	while head < q.size():
+		var cur := q[head] as Vector2i
+		head += 1
+		if cur != access and _reachable.has(cur):
+			target = cur
+			break
+		for d in _CARVE_DIRS:
+			var n: Vector2i = cur + (d as Vector2i)
+			if not _in_bounds(n.x, n.y, world) or came.has(n):
+				continue
+			came[n] = cur
+			q.append(n)
+	if target == Vector2i(-1, -1):
+		return   # degenerate — nothing reachable anywhere
+
+	# Carve the route: convert impassable tiles to open ground (a doorway/path).
+	var cur := target
+	while cur != access:
+		var t := world[cur.y][cur.x] as Tile
+		if not t.is_passable():
+			t.terrain = "open"
+		cur = came[cur] as Vector2i
+	var at := world[access.y][access.x] as Tile
+	if not at.is_passable():
+		at.terrain = "open"
+
+	# Fold the access tile's now-connected pocket into the reachable set.
+	_flood_union(world, access)
+
+
+func _flood_union(world: Array, start: Vector2i) -> void:
+	var q: Array = [start]
+	var head: int = 0
+	_reachable[start] = true
+	while head < q.size():
+		var cur := q[head] as Vector2i
+		head += 1
+		for d in _CARVE_DIRS:
+			var n: Vector2i = cur + (d as Vector2i)
+			if not _in_bounds(n.x, n.y, world) or _reachable.has(n):
+				continue
+			if not (world[n.y][n.x] as Tile).is_passable():
+				continue
+			_reachable[n] = true
+			q.append(n)

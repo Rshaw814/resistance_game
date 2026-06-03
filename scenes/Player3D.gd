@@ -16,6 +16,7 @@ extends CharacterBody3D
 # ---- Constants ---------------------------------------------------------------
 
 const GRAVITY:           float = 18.0
+const JUMP_SPEED:        float = 7.0    # ~1.3 m hop — clears low objects / steps onto stairs
 const EYE_HEIGHT:        float = 0.75
 const CROUCH_EYE_HEIGHT: float = 0.30
 const MOUSE_SENSITIVITY: float = 0.0025
@@ -268,6 +269,9 @@ func _physics_process(delta: float) -> void:
 		velocity.y -= GRAVITY * delta
 	else:
 		velocity.y = 0.0
+		# Jump (human only) — Space. Clears low obstacles and steps onto stairs.
+		if not ai_controlled and Input.is_key_pressed(KEY_SPACE):
+			velocity.y = JUMP_SPEED
 
 	# Basis vectors for this view mode
 	var forward: Vector3

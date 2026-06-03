@@ -258,6 +258,13 @@ const COVER_VALUES: Dictionary = {
 	# Distinct site structures
 	"radio_mast": 0.0,    # lattice mast — no cover, impassable
 	"silo":       0.85,   # grain silo — solid cylinder, impassable
+	# Civic buildings
+	"town_hall":  0.85,
+	"church":     0.85,
+	"police":     0.85,
+	"clinic":     0.85,
+	# Major road
+	"avenue":     0.0,
 }
 
 # --- LOS opacity per terrain ---
@@ -287,6 +294,13 @@ const LOS_OPACITY: Dictionary = {
 	# Distinct site structures
 	"radio_mast": 0.0,    # lattice tower — line of sight passes through
 	"silo":       1.0,    # solid grain silo — full sightline block
+	# Civic buildings
+	"town_hall":  1.0,
+	"church":     1.0,
+	"police":     1.0,
+	"clinic":     1.0,
+	# Major road
+	"avenue":     0.0,
 }
 
 # --- Skills ---

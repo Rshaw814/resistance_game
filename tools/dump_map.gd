@@ -10,6 +10,8 @@ const GLYPH := {
 	"building": "B", "warehouse": "W", "armory": "A", "barracks": "K",
 	"prison": "P", "container": "c", "fence": "f", "watchtower": "t",
 	"sandbag": "s", "silo": "O", "radio_mast": "I", "wall": "X", "rubble": "r",
+	"town_hall": "H", "church": "†", "police": "Q", "clinic": "Y",
+	"avenue": "=",
 }
 
 func _init() -> void:
@@ -25,8 +27,9 @@ func _init() -> void:
 
 	var w: int = GameWorld.width
 	var h: int = GameWorld.height
-	print("=== %s  (%dx%d)  buildings=%d  patrols=%d ===" % [
-		archetype, w, h, GameWorld.buildings.size(), GameWorld.patrols.size()])
+	print("=== %s  (%dx%d)  buildings=%d  patrols=%d  civilians=%d ===" % [
+		archetype, w, h, GameWorld.buildings.size(), GameWorld.patrols.size(),
+		GameWorld.civilians.size()])
 
 	# Downsample to fit ~96 cols wide max (each cell = most common glyph in block)
 	var step: int = maxi(1, int(ceil(float(w) / 96.0)))

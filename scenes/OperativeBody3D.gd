@@ -32,6 +32,7 @@ const COLORS: Array = [
 const MOVE_SPEED:   float = 5.5
 const CROUCH_SPEED: float = 2.5
 const GRAVITY:      float = 20.0
+const JUMP_SPEED:   float = 7.5    # auto-hop to clear low obstacles / stair lips
 
 var _grid_x:   int             = -999
 var _grid_y:   int             = -999
@@ -65,11 +66,17 @@ func _build_visuals() -> void:
 	add_child(col_shape)
 
 func _physics_process(delta: float) -> void:
+	var wants_move: bool = Vector2(ai_wish_dir.x, ai_wish_dir.z).length_squared() > 0.001
+
 	# Gravity — keep body grounded.
 	if not is_on_floor():
 		velocity.y -= GRAVITY * delta
 	else:
 		velocity.y = 0.0
+		# Auto-jump — trying to move but blocked by a low obstacle / stair lip:
+		# hop to clear it instead of stalling against the geometry.
+		if wants_move and is_on_wall():
+			velocity.y = JUMP_SPEED
 
 	# Horizontal movement from wish direction (xz plane only).
 	var speed: float = CROUCH_SPEED if ai_crouching else MOVE_SPEED

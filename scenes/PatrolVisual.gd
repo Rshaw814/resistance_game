@@ -155,44 +155,35 @@ func _process(delta: float) -> void:
 	if not visible:
 		return
 
-	# Never track GameWorld.player's XZ directly here — movement is driven by
-	# the logical agent belief/target, not omniscient true position.
-	# Y (floor height) is included when hunting so the guard routes through stairs.
+	# Movement steers toward the logical target waypoint.  XZ uses DIRECT
+	# movement (the grid AI already produces a wall-avoiding route, and waypoints
+	# are reachable in a straight line) — no NavigationAgent3D dependency, which
+	# is what stalled guards in the region world (its huge async navmesh left the
+	# path query degenerate).  The nav agent is kept only for floor Y (stairs).
 	if _agent_ref != null:
 		var logical: Vector2i = _agent_ref.get_logical_target()
 		var ts: float = Constants.TILE_SIZE
 		var tgt_floor_y: float = 0.0
 		if _alert_state == "hunting":
-			# player_body_3d_y is body centre; subtract ~0.88 to get floor surface
 			tgt_floor_y = maxf(GameWorld.player_body_3d_y - 0.88, 0.0)
 		else:
-			# During investigate / pursue / sweep use the belief floor so guards
-			# navigate to the correct story rather than always staying at ground level.
 			var bfloor: int = _agent_ref.belief.belief_floor
 			if bfloor > 0 and bfloor < GameWorld.floor_heights.size():
 				tgt_floor_y = float(GameWorld.floor_heights[bfloor])
 		_target = Vector3(logical.x * ts + ts * 0.5, tgt_floor_y, logical.y * ts + ts * 0.5)
 
-	# Keep nav agent's destination in sync with logical target (includes floor Y)
+	# Keep the nav agent's destination roughly in sync (used for stair Y only).
 	if _nav_agent.target_position.distance_to(_target) > 0.3:
 		_nav_agent.target_position = _target
 
-	# Nav-agent path following with direct-movement fallback
+	# Direct XZ movement toward the logical target waypoint.
 	var to_target = Vector3(_target.x - position.x, 0.0, _target.z - position.z)
 	var dist      = to_target.length()
 	var move_dir  = Vector3.ZERO   # actual 3D movement direction this frame
 
 	if dist > 0.04:
 		var speed: float = SPEED.get(_alert_state, 2.0)
-		var dir: Vector3
-		if not _nav_agent.is_navigation_finished():
-			var next_pos = _nav_agent.get_next_path_position()
-			var to_next  = Vector3(next_pos.x - global_position.x, 0.0,
-								   next_pos.z - global_position.z)
-			dir = to_next.normalized() if to_next.length_squared() > 0.001 \
-				else to_target.normalized()
-		else:
-			dir = to_target.normalized()
+		var dir: Vector3 = to_target.normalized()
 		var step = dir * speed * delta
 		if step.length() >= dist:
 			position.x = _target.x
@@ -215,16 +206,20 @@ func _process(delta: float) -> void:
 	# Vision cone inherits body rotation automatically as a child node —
 	# no explicit look_at needed; it always points where the guard faces.
 
-	# Y ALWAYS follows the navmesh/link path height, so guards climb stairs (and
-	# follow terrain) in every state — not only while hunting an upstairs target.
-	# When the path is finished the guard simply holds its current surface height
-	# (whatever floor / hill it reached) instead of snapping back to ground.
+	# Y follows the navmesh/link path height so guards climb stairs and follow
+	# terrain.  Default: hold the current surface.  Only adopt the nav sample as
+	# ground when it's a GENUINE waypoint ahead (non-zero horizontal distance) —
+	# when the navmesh has no path yet (e.g. the region's async bake is still in
+	# progress) get_next_path_position() returns our own body position, and
+	# trusting its Y would add stand_h every frame → the guard floats away.
 	var stand_h: float = 0.33 if _is_crouching else 0.75
-	var surface_y: float
+	var surface_y: float = position.y - stand_h   # hold current surface by default
 	if not _nav_agent.is_navigation_finished():
-		surface_y = _nav_agent.get_next_path_position().y
-	else:
-		surface_y = position.y - stand_h   # hold current surface (no snap-down)
+		var np := _nav_agent.get_next_path_position()
+		var horiz: float = Vector2(np.x - global_position.x,
+								   np.z - global_position.z).length()
+		if horiz > 0.15:
+			surface_y = np.y
 	position.y = lerpf(position.y, surface_y + stand_h, delta * 6.0)
 
 	# ADS: rebuild vision cone whenever aiming state changes so the cone

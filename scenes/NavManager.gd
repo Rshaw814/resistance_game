@@ -28,6 +28,10 @@ func _ready() -> void:
 	# attach to the navmesh even when they sit slightly off the baked surface
 	# (e.g. near a stair hole or on an upper-floor slab edge).
 	NavigationServer3D.map_set_link_connection_radius(_region.get_navigation_map(), 2.5)
+	# Match the navigation map's cell size/height to the mesh to avoid the
+	# "rasterization mismatch" warnings.
+	NavigationServer3D.map_set_cell_size(_region.get_navigation_map(), mesh.cell_size)
+	NavigationServer3D.map_set_cell_height(_region.get_navigation_map(), mesh.cell_height)
 
 	GameWorld.world_generated.connect(_on_world_generated)
 	if not GameWorld.world.is_empty():
