@@ -6,15 +6,26 @@ extends Node3D
 
 var _agent = null
 var _mat: StandardMaterial3D
-var _target: Vector3 = Vector3.ZERO
 var _home_interior: Vector3 = Vector3.ZERO   # standing spot inside the home
 var _work_interior: Vector3 = Vector3.ZERO   # standing spot inside the workplace
 
+# Breadcrumb trail of tile centres the agent has stepped through, walked in
+# order so the body follows the actual (wall-respecting) path instead of cutting
+# straight across corners/walls toward a far target.
+var _crumbs:     Array    = []
+var _last_tile:  Vector2i = Vector2i(-9999, -9999)
+var _go_indoor:  bool     = false
+var _indoor_target: Vector3 = Vector3.ZERO
+
 const _DIRS: Array = [Vector2i(1,0), Vector2i(-1,0), Vector2i(0,1), Vector2i(0,-1)]
+const CRUMB_MAX: int = 14
+const CULL_DIST: int = 42   # tiles — beyond this the body isn't drawn/animated
 
 const STAND_H: float = 0.75
-const WALK_SPEED:  float = 3.0
-const PANIC_SPEED: float = 5.5
+# Match the logical agent's pace (1 tile / sim-tick ≈ 4 m/s) so the trail stays
+# short and the body never lags far enough to cut a corner.
+const WALK_SPEED:  float = 4.0
+const PANIC_SPEED: float = 6.0
 
 # Muted civilian clothing tones — distinct from guards (alert-coloured) and
 # operatives (bright).  Index by id for per-person variety.
@@ -40,24 +51,43 @@ func setup(agent) -> void:
 	_home_interior = _interior_pos(agent.home_tile)
 	_work_interior = _interior_pos(agent.work_tile)
 	position = _home_interior   # civilians start the day at home (inside)
-	_target  = position
 
 
 # Called each sim tick with the latest agent state.
 func update(agent) -> void:
-	_agent  = agent
-	visible = agent.is_alive()
-	if not visible:
+	_agent = agent
+	if not agent.is_alive():
+		visible = false
 		return
-	# Indoors when home/working/hiding; otherwise at the live grid position.
-	if agent.state == "at_home" or agent.state == "hide" or agent.state == "cower":
-		_target = _home_interior
-	elif agent.state == "at_work":
-		_target = _work_interior
-	else:
-		var ts: float = Constants.TILE_SIZE
-		_target = Vector3(agent.x * ts + ts * 0.5,
+	var ts: float = Constants.TILE_SIZE
+	# Distance cull — only render/animate civilians near the player.  Logical
+	# simulation (movement, traffic field, social) keeps running regardless.
+	var pl = GameWorld.player
+	var near: bool = pl != null and \
+		(abs(agent.x - pl.x) + abs(agent.y - pl.y)) <= CULL_DIST
+	if not near:
+		visible = false
+		# Keep the body tracking the agent so it's correct when it re-appears.
+		position = Vector3(agent.x * ts + ts * 0.5,
 			_ground_y(agent.x, agent.y) + STAND_H, agent.y * ts + ts * 0.5)
+		_crumbs.clear()
+		_last_tile = Vector2i(agent.x, agent.y)
+		return
+	visible = true
+	# Drop a breadcrumb whenever the agent steps to a new (passable) tile.
+	var tile := Vector2i(agent.x, agent.y)
+	if tile != _last_tile:
+		_last_tile = tile
+		_crumbs.append(Vector3(tile.x * ts + ts * 0.5,
+			_ground_y(tile.x, tile.y) + STAND_H, tile.y * ts + ts * 0.5))
+		if _crumbs.size() > CRUMB_MAX:
+			_crumbs.pop_front()
+	# Once the trail is walked out, step indoors for home/work/hide states.
+	# Home/work/hiding put the body inside its own building; bar/church/market/
+	# park leave it outdoors at the venue door (it gathered there via breadcrumbs).
+	_go_indoor = agent.state in ["at_home", "at_work", "hide", "cower"]
+	if _go_indoor:
+		_indoor_target = _work_interior if agent.state == "at_work" else _home_interior
 	# Subtle fear tint — calm colour shifts toward pale when panicking.
 	if agent.fear >= 0.35:
 		_mat.albedo_color = COLORS[agent.id % COLORS.size()].lerp(
@@ -69,23 +99,34 @@ func update(agent) -> void:
 func _process(delta: float) -> void:
 	if not visible:
 		return
-	var to := _target - position
-	var horiz := Vector3(to.x, 0.0, to.z)
+	# Next goal: the front breadcrumb, else the indoor spot, else hold.
+	var tgt: Vector3
+	if not _crumbs.is_empty():
+		tgt = _crumbs[0]
+	elif _go_indoor:
+		tgt = _indoor_target
+	else:
+		tgt = position
+
+	var spd: float = WALK_SPEED
+	if _agent != null and (_agent.state == "flee" or _agent.state == "fight"):
+		spd = PANIC_SPEED
+
+	var horiz := Vector3(tgt.x - position.x, 0.0, tgt.z - position.z)
 	if horiz.length() > 0.02:
 		var dir := horiz.normalized()
-		var spd: float = WALK_SPEED
-		if _agent != null and (_agent.state == "flee" or _agent.state == "fight"):
-			spd = PANIC_SPEED
 		var step := dir * spd * delta
 		if step.length() >= horiz.length():
-			position.x = _target.x
-			position.z = _target.z
+			position.x = tgt.x
+			position.z = tgt.z
+			if not _crumbs.is_empty():
+				_crumbs.pop_front()   # reached this breadcrumb; advance
 		else:
 			position.x += step.x
 			position.z += step.z
 		var yaw := atan2(-dir.x, -dir.z)
 		rotation.y = lerp_angle(rotation.y, yaw, delta * 10.0)
-	position.y = lerpf(position.y, _target.y, delta * 6.0)
+	position.y = lerpf(position.y, tgt.y, delta * 6.0)
 
 
 # World position one tile inside the building adjacent to `anchor` (the access

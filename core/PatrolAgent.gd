@@ -49,6 +49,48 @@ static var _guard_model_load_attempted: bool                    = false
 ## Prevents re-applying on every update() tick.
 var _params_applied: bool = false
 
+# Reset all per-episode runtime state without touching identity, spawn position,
+# patrol_route, guard_group, or guard_type — those are world-level data.
+# Called by GameWorld.reset_tactical() to avoid re-running OccupationPlanner.
+func reset_for_episode() -> void:
+	hp                   = max_hp
+	current_action       = "patrol"
+	_action_commitment   = 0
+	alert_state          = "patrol"
+	alert_tier           = 0
+	_alert_tier_timer    = 0
+	_params_applied      = false
+	is_crouching         = false
+	is_aiming            = false
+	is_moving            = false
+	suspicion            = 0.0
+	fear                 = 0.0
+	shoot_timer          = 0
+	chaos_timer          = 0
+	suppressed           = false
+	suppressed_until     = 0.0
+	_search_target       = Vector2i(-1, -1)
+	_cover_target        = Vector2i(-1, -1)
+	_cover_peek_timer    = 0
+	_is_peeking          = false
+	_pursue_extensions   = 0
+	_last_event_tick     = -20
+	_look_timer          = 0
+	route_idx            = 0
+	current_assignment   = null
+	tactical_role        = ""
+	active_contract      = null
+	strategic_role       = ""
+	strategic_district   = -1
+	communication_quality = 0.80
+	belief               = BeliefState.new()
+	if belief_map != null and belief_map.is_initialized():
+		belief_map.initialize(belief_map.width, belief_map.height, id, "occupier")
+	# Restore spawn position (first waypoint on the patrol route).
+	if not patrol_route.is_empty():
+		x = (patrol_route[0] as Vector2i).x
+		y = (patrol_route[0] as Vector2i).y
+
 # Facing direction (8-directional)
 var facing_dx: int = 1
 var facing_dy: int = 0
@@ -126,6 +168,12 @@ var patrol_route:    Array  = []
 var route_idx:       int    = 0
 var guard_group:     String = ""
 var guard_type:      String = "road"
+
+# Strategic (campaign) assignment — set by OccupierStrategy (slice #5). A guard
+# peeled off site duty into a roving "street" patrol carries the district it has
+# been deployed to; "raid" guards are temporarily redirected to a safehouse.
+var strategic_role:     String = ""    # "" (site) | "street" | "raid"
+var strategic_district: int    = -1
 
 # ---- Per-guard personality ---------------------------------------------------
 # Randomised at spawn so identical-evidence guards still diverge in behavior.
@@ -242,6 +290,15 @@ func update(world: Array, player: PlayerState, tick: int) -> Array:
 
 	# Derive alert_state for downstream consumers before anything else runs.
 	alert_state = ACTION_TO_STATE.get(current_action, "patrol")
+
+	# No live threat anywhere to perceive or hunt (e.g. the player is down): the
+	# guard simply continues its beat. Avoids any privileged-player sentinel.
+	if effective_player == null:
+		belief.tick_decay()
+		_do_patrol_move(world)
+		_look_around_occasionally()
+		is_moving = (x != _prev_x or y != _prev_y)
+		return messages
 
 	# 1. Perception — decay existing evidence, then gather fresh evidence
 	_perceive(world, effective_player, tick, messages)
@@ -367,12 +424,25 @@ func apply_learned_params() -> void:
 # =============================================================================
 # Perception layer
 # =============================================================================
+# Whether this guard can perceive `target` as a threat. Every operative (the
+# player included — there is no privileged main character) BLENDS IN: merely
+# being seen doesn't register UNLESS the target is flagged suspicious (overt act)
+# or this guard is already alerted (shot at / heard gunfire / hunting).
+func _player_perceivable(target: PlayerState, raw_can_see: bool) -> bool:
+	if not target.is_suspect:
+		var alerted: bool = suspicion >= 0.3 \
+			or current_action in ["pursue", "sweep", "investigate", "engage"]
+		if not alerted:
+			return false
+	return raw_can_see
+
+
 func _perceive(world: Array, player: PlayerState, _tick: int, _messages: Array) -> void:
 	# Decay all evidence one tick.
 	belief.tick_decay()
 
-	# Attempt direct visual contact.
-	var can_see = LosSystem.patrol_can_see(self, player, world)
+	# Attempt direct visual contact (gated so a blending player isn't noticed).
+	var can_see = _player_perceivable(player, LosSystem.patrol_can_see(self, player, world))
 	if can_see:
 		var dist: int = abs(x - player.x) + abs(y - player.y)
 		# Confidence and radius scale with distance — a glimpse at max vision
@@ -462,7 +532,7 @@ func _suspicion_rate(dist: int, player: PlayerState) -> float:
 # =============================================================================
 func _select_action(world: Array, player: PlayerState, messages: Array, _tick: int) -> void:
 	var dist     = abs(x - player.x) + abs(y - player.y)
-	var can_see  = LosSystem.patrol_can_see(self, player, world)
+	var can_see  = _player_perceivable(player, LosSystem.patrol_can_see(self, player, world))
 	var in_range = dist <= vision_radius()
 
 	# Hard override: player directly visible and in range → engage immediately.
@@ -597,8 +667,17 @@ func _score_actions(_world: Array, _player: PlayerState, _can_see: bool) -> Dict
 	else:
 		scores["sweep"] = 0.0
 
-	# return: calming down — belief spent, suspicion waning
-	var return_weight := (1.0 - sus) * (1.0 - conf) * get_action_param("return_score_weight", 1.8)
+	# return: calming down — belief spent, suspicion waning.
+	# ONLY score "return" when the guard has something to return FROM: recently
+	# elevated suspicion or a recently-active belief. A guard at baseline (sus=0,
+	# conf=0) with no recent contact should patrol normally, not drift into
+	# cautious_return indefinitely. This fixes the "4000 cautious_return with no
+	# belief" anomaly the debug logger surfaced.
+	var return_weight: float = 0.0
+	var had_contact: bool = suspicion > 0.05 or belief.is_active() \
+		or current_action == "return"   # already in return — allow it to complete
+	if had_contact:
+		return_weight = (1.0 - sus) * (1.0 - conf) * get_action_param("return_score_weight", 1.8)
 	scores["return"] = maxf(0.0, return_weight * personality.caution)
 
 	# Alert tier suppresses de-escalation: a guard who just confirmed a sighting
@@ -1083,8 +1162,17 @@ func _pick_nearest_threat(world: Array) -> PlayerState:
 	var threats := GameWorld.get_all_threats()
 	var best_visible:      PlayerState = null
 	var best_visible_dist: int         = 999999
-	var best_overall:      PlayerState = null
-	var best_overall_dist: int         = 999999
+	# When nobody is visible the guard must NOT home in on a threat's true position
+	# (it can't see them). Instead it focuses on whichever threat best matches what
+	# it currently BELIEVES — its tracked search centre. Only if it has no belief
+	# at all does it fall back to nearest-overall as a last resort.
+	var has_belief: bool = belief.is_active()
+	var bx: int = roundi(belief.pos.x)
+	var by: int = roundi(belief.pos.y)
+	var best_belief:      PlayerState = null
+	var best_belief_dist: int         = 999999
+	var best_overall:     PlayerState = null
+	var best_overall_dist: int        = 999999
 
 	for t_obj in threats:
 		var t := t_obj as PlayerState
@@ -1097,12 +1185,17 @@ func _pick_nearest_threat(world: Array) -> PlayerState:
 		if LosSystem.patrol_can_see(self, t, world) and d < best_visible_dist:
 			best_visible_dist = d
 			best_visible      = t
+		if has_belief:
+			var bd: int = abs(t.x - bx) + abs(t.y - by)
+			if bd < best_belief_dist:
+				best_belief_dist = bd
+				best_belief      = t
 
 	if best_visible != null:
-		return best_visible
-	if best_overall != null:
-		return best_overall
-	return GameWorld.player   # ultimate fallback — should never be reached
+		return best_visible          # honest: actually in line of sight
+	if best_belief != null:
+		return best_belief           # tracking whoever fits the current belief
+	return best_overall              # last resort (null only if no live threats)
 
 # =============================================================================
 # Weapon profile
@@ -1481,8 +1574,8 @@ func get_logical_target() -> Vector2i:
 				return _cover_target   # show cover destination in debug
 			if _current_target != null:
 				return Vector2i(_current_target.x, _current_target.y)
-			if GameWorld.player != null:
-				return Vector2i(GameWorld.player.x, GameWorld.player.y)
+			if belief.is_active():
+				return Vector2i(roundi(belief.pos.x), roundi(belief.pos.y))
 	return Vector2i(x, y)
 
 func take_damage(amount: int) -> void:

@@ -3,8 +3,11 @@ extends Node
 # --- World ---
 const TILE_SIZE:  float = 4.0   # metres per tile in 3D world
 const HILL_SCALE: float = 3.5   # multiplier: tile.height units → world metres
-const GRID_W: int = 48
-const GRID_H: int = 48
+# Updated at generation to match the actual world size (48 for single-biome
+# archetypes, 192 for the region). ALL nav/belief/danger/pathfinding systems
+# read from here — no hardcoded 48 anywhere else.
+var GRID_W: int = 48
+var GRID_H: int = 48
 const PLAYER_START: Vector2i = Vector2i(2, 2)  # player and world-gen safe zone origin
 
 # --- Simulation ---
@@ -265,6 +268,9 @@ const COVER_VALUES: Dictionary = {
 	"clinic":     0.85,
 	# Major road
 	"avenue":     0.0,
+	# Recreation
+	"park":       0.25,   # open green — light cover from trees/benches, passable
+	"bar":        0.85,   # building
 }
 
 # --- LOS opacity per terrain ---
@@ -301,6 +307,9 @@ const LOS_OPACITY: Dictionary = {
 	"clinic":     1.0,
 	# Major road
 	"avenue":     0.0,
+	# Recreation
+	"park":       0.25,
+	"bar":        1.0,
 }
 
 # --- Skills ---

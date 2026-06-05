@@ -132,6 +132,8 @@ func generate(width: int, height: int,
 	_roads_installation_connectors()
 	_roads_rural_lanes()
 	_roads_alleys()   # bisect large blocks with 1-tile service lanes
+	_place_markets()  # crowd-gathering plazas (high foot traffic)
+	_place_parks_and_bars()   # green recreation + nightlife
 
 	# Civic landmarks claim whole blocks BEFORE normal block fill, so they're
 	# never overwritten (their terrain isn't "open", so block fill skips it).
@@ -151,7 +153,47 @@ func generate(width: int, height: int,
 	_place_installation_guards(out_patrols)
 
 	WorldGenSystem._place_resistance(_world, out_cells, width, height)
+
+	# Populate GameWorld's district index (downtown / midtown / suburb / etc.).
+	_build_districts()
 	return _world
+
+
+# Per-zone district index written into GameWorld (id grid + districts list).
+func _build_districts() -> void:
+	var type_to_id: Dictionary = {}
+	var dlist: Array = []
+	var sums: Dictionary = {}   # type -> [sumx, sumy, count]
+	var grid: Array = []
+	for y in range(_h):
+		var row: Array = []
+		for x in range(_w):
+			var ty: String = _district_type(x, y)
+			if not type_to_id.has(ty):
+				type_to_id[ty] = dlist.size()
+				dlist.append({"id": dlist.size(), "type": ty,
+					"centroid": Vector2i.ZERO, "name": ""})
+				sums[ty] = [0, 0, 0]
+			row.append(int(type_to_id[ty]))
+			var s: Array = sums[ty]
+			s[0] += x; s[1] += y; s[2] += 1
+		grid.append(row)
+	for ty in sums:
+		var s: Array = sums[ty]
+		(dlist[int(type_to_id[ty])] as Dictionary)["centroid"] = \
+			Vector2i(s[0] / maxi(s[2], 1), s[1] / maxi(s[2], 1))
+	GameWorld.district_grid = grid
+	GameWorld.districts      = dlist
+
+
+func _district_type(x: int, y: int) -> String:
+	match _zones[y][x]:
+		Z_URBAN:
+			return "downtown" if _devlevel[y][x] >= float(P["downtown_level"]) else "midtown"
+		Z_SUBURBAN:   return "suburb"
+		Z_INDUSTRIAL: return "industrial"
+		Z_MILITARY:   return "compound"
+		_:            return "rural"
 
 
 # Garrison each installation with a small perimeter patrol so outposts, the
@@ -193,6 +235,7 @@ func _build_density_field() -> void:
 	_city = Vector2i(
 		clampi(_w / 2 + randi_range(-_w / 12, _w / 12), 20, _w - 20),
 		clampi(_h / 2 + randi_range(-_h / 12, _h / 12), 20, _h - 20))
+	GameWorld.city_center = _city   # expose for player spawn placement
 
 	var reach: float = minf(_w, _h) * 0.5 * float(P["city_reach_frac"])
 	var warp:  float = float(P["field_warp"])
@@ -436,6 +479,148 @@ func _roads_rural_lanes() -> void:
 			continue
 		# Walk toward the city until we hit a road, laying dirt on rural tiles.
 		_draw_road(Vector2i(ax, ay), _city, "dirt", false, true)
+
+
+# Market plazas — open "market" terrain in the developed core where civilians
+# gather, creating natural crowd cover.  Centres stored in GameWorld.markets.
+func _place_markets() -> void:
+	var count: int = randi_range(2, 3)
+	var sz: int = 6
+	var placed: int = 0
+	for _a in range(600):
+		if placed >= count:
+			break
+		var mx: int = randi_range(6, _w - sz - 4)
+		var my: int = randi_range(6, _h - sz - 4)
+		if _try_market(mx, my, sz):
+			placed += 1
+	# Guarantee at least one market: spiral out from the city centre.
+	if placed == 0:
+		for r in range(0, maxi(_w, _h), 4):
+			var done := false
+			for ang in range(0, 360, 30):
+				var mx: int = _city.x + int(cos(deg_to_rad(ang)) * r) - sz / 2
+				var my: int = _city.y + int(sin(deg_to_rad(ang)) * r) - sz / 2
+				if _try_market(mx, my, sz, true):
+					done = true; break
+			if done:
+				break
+
+
+# Try to stamp a market plaza at (mx,my). `force` skips the flat/density checks.
+func _try_market(mx: int, my: int, sz: int, force: bool = false) -> bool:
+	if mx < 2 or my < 2 or mx + sz >= _w - 2 or my + sz >= _h - 2:
+		return false
+	var cx: int = mx + sz / 2
+	var cy: int = my + sz / 2
+	if not force:
+		if _zones[cy][cx] != Z_URBAN and _zones[cy][cx] != Z_SUBURBAN:
+			return false
+		if _devlevel[cy][cx] < 0.25:
+			return false
+		if not _is_flat_patch(mx, my, sz, sz, float(P["install_flat_tol"]) + 1.5):
+			return false
+	# Need a substantial open plaza (roads/alleys may cross it — that's fine).
+	var open_n: int = 0
+	for dy in range(sz):
+		for dx in range(sz):
+			if _protected[my + dy][mx + dx]:
+				return false
+			if (_world[my + dy][mx + dx] as Tile).terrain == "open":
+				open_n += 1
+	if open_n < int(sz * sz * 0.5):
+		return false
+	# Keep markets apart.
+	for m_obj in GameWorld.markets:
+		var m: Vector2i = m_obj
+		if abs(m.x - cx) + abs(m.y - cy) < 22:
+			return false
+	for dy in range(sz):
+		for dx in range(sz):
+			var t := _world[my + dy][mx + dx] as Tile
+			if t.terrain == "open":   # preserve roads/avenues running through
+				t.terrain = "market"
+	GameWorld.markets.append(Vector2i(cx, cy))
+	return true
+
+
+# Parks (large open green plazas, daytime recreation) + bars (small nightlife
+# buildings).  Recorded in GameWorld.parks / GameWorld.bars for civilian AI.
+func _place_parks_and_bars() -> void:
+	# Parks — open green areas (plaza-style stamp of "park").
+	var pcount: int = randi_range(2, 3)
+	var psz: int = 7
+	var pp: int = 0
+	for _a in range(500):
+		if pp >= pcount: break
+		var mx: int = randi_range(6, _w - psz - 4)
+		var my: int = randi_range(6, _h - psz - 4)
+		if _try_plaza(mx, my, psz, "park", GameWorld.parks, 24, 0.12):
+			pp += 1
+
+	# Bars — small buildings on open ground.
+	var bcount: int = randi_range(2, 4)
+	var bsz: int = 3
+	var bp: int = 0
+	for _a in range(500):
+		if bp >= bcount: break
+		var mx: int = randi_range(6, _w - bsz - 4)
+		var my: int = randi_range(6, _h - bsz - 4)
+		var cx: int = mx + bsz / 2
+		var cy: int = my + bsz / 2
+		if _zones[cy][cx] != Z_URBAN and _zones[cy][cx] != Z_SUBURBAN: continue
+		if _devlevel[cy][cx] < 0.2: continue
+		var ok := true
+		for dy in range(bsz):
+			for dx in range(bsz):
+				if _protected[my + dy][mx + dx] or (_world[my + dy][mx + dx] as Tile).terrain != "open":
+					ok = false; break
+			if not ok: break
+		if not ok: continue
+		var too_close := false
+		for b_obj in GameWorld.bars:
+			var b: Vector2i = b_obj
+			if abs(b.x - cx) + abs(b.y - cy) < 16: too_close = true; break
+		if too_close: continue
+		_fill_rect(mx, my, bsz, bsz, "bar")
+		# access tile just south of the footprint
+		GameWorld.bars.append(Vector2i(cx, my + bsz))
+		bp += 1
+
+
+# Generic plaza stamp (open terrain) used for markets and parks.
+func _try_plaza(mx: int, my: int, sz: int, terrain: String, out_list: Array,
+		sep: int, min_devlevel: float) -> bool:
+	if mx < 2 or my < 2 or mx + sz >= _w - 2 or my + sz >= _h - 2:
+		return false
+	var cx: int = mx + sz / 2
+	var cy: int = my + sz / 2
+	if _zones[cy][cx] != Z_URBAN and _zones[cy][cx] != Z_SUBURBAN:
+		return false
+	if _devlevel[cy][cx] < min_devlevel:
+		return false
+	if not _is_flat_patch(mx, my, sz, sz, float(P["install_flat_tol"]) + 1.5):
+		return false
+	var open_n: int = 0
+	for dy in range(sz):
+		for dx in range(sz):
+			if _protected[my + dy][mx + dx]:
+				return false
+			if (_world[my + dy][mx + dx] as Tile).terrain == "open":
+				open_n += 1
+	if open_n < int(sz * sz * 0.5):
+		return false
+	for m_obj in out_list:
+		var m: Vector2i = m_obj
+		if abs(m.x - cx) + abs(m.y - cy) < sep:
+			return false
+	for dy in range(sz):
+		for dx in range(sz):
+			var t := _world[my + dy][mx + dx] as Tile
+			if t.terrain == "open":
+				t.terrain = terrain
+	out_list.append(Vector2i(cx, cy))
+	return true
 
 
 # Service alleys — bisect each large block with a 1-tile through-lane connecting
@@ -997,7 +1182,10 @@ func _place_civic_block(blocks: Array, kind: String, fw: int, fh: int,
 	var bx: int = r.position.x + (r.size.x - fw) / 2
 	var by_: int = r.position.y + (r.size.y - fh) / 2
 	_stamp_civic(bx, by_, fw, fh, kind)
-	centers.append(Vector2i(r.position.x + r.size.x / 2, r.position.y + r.size.y / 2))
+	var ctr := Vector2i(r.position.x + r.size.x / 2, r.position.y + r.size.y / 2)
+	centers.append(ctr)
+	if kind == "church":
+		GameWorld.churches.append(Vector2i(bx + fw / 2, by_ + fh))   # access tile
 	blocks.remove_at(best)
 	return true
 
@@ -1018,7 +1206,9 @@ func _place_rural_churches(count: int, centers: Array) -> void:
 		if not ok: continue
 		if not _civic_footprint_clear(rx, ry, 5, 6): continue
 		_stamp_civic(rx, ry, 5, 6, "church")
-		centers.append(Vector2i(rx + 2, ry + 3)); placed += 1
+		centers.append(Vector2i(rx + 2, ry + 3))
+		GameWorld.churches.append(Vector2i(rx + 2, ry + 6))   # access tile
+		placed += 1
 
 
 # True if a footprint is entirely open/field rural ground (no roads/structures).

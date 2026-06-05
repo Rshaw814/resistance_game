@@ -19,6 +19,7 @@ extends RefCounted
 
 # ---- State constants --------------------------------------------------------
 const STATE_PLAN_OBJ  = "plan_to_objective"
+const STATE_SCOUT     = "scout_area"         # move toward objective while blending, below conf threshold
 const STATE_MOVE_OBJ  = "move_to_objective"
 const STATE_HIDE      = "hide_or_wait"
 const STATE_REROUTE   = "reroute"
@@ -121,6 +122,15 @@ const CONF_PER_GUARD:  float = 0.18   # confidence target added per known guard 
 const CONF_SCAN_BONUS: float = 0.12   # one-time boost when a scan cycle completes
 const CONF_DECAY:      float = 0.004  # confidence lost per tick as intel ages
 const CONF_RAMP:       float = 0.05   # max confidence gained per tick when guards visible
+
+# ---- Confidence gate (3b placeholder) ---------------------------------------
+# The operative's meta-goal is to destabilize the occupation, but it ACTS on
+# the information it currently has. Until it knows enough about its immediate
+# environment, it scouts while blending in rather than committing to an
+# objective action. Actions that require exposing the operative (commit to
+# objective, engage, takedown) are gated on confidence >= this threshold.
+# This is the trainable parameter for the eventual EV-based 3b policy.
+const CONF_ACT_THRESHOLD: float = 0.35   # must know ≥ 2 guard positions to commit
 
 # ---- Exposure ---------------------------------------------------------------
 # Open-ground penalty added to A* tile costs, scaled by (1 - confidence).
@@ -463,6 +473,7 @@ func tick(world: Array) -> void:
 		STATE_MOVE_EXT:    _do_move_to_extract(world)
 		STATE_EVADE:       _do_evade(world)
 		STATE_RECON:       _do_recon(world)
+		STATE_SCOUT:       _do_scout(world)
 		STATE_FOLLOW_ORDER: _do_follow_order(world)
 
 	# Sync position back to the backing state (GameWorld.player in proxy mode,
@@ -1025,9 +1036,87 @@ func _do_recon(_world: Array) -> void:
 		_recon_scans_done += 1
 		# Boost confidence: completing a deliberate scan validates our situational picture.
 		confidence = minf(CONF_MAX, confidence + CONF_SCAN_BONUS)
-		_log("Scan #%d complete — conf:%.2f  %d guards known — replanning" % [
-			_recon_scans_done, confidence, known_guards.size()])
-		state = STATE_PLAN_EXT if objective_complete else STATE_PLAN_OBJ
+
+		if objective_complete:
+			_log("Scan #%d complete — conf:%.2f — extracting" % [_recon_scans_done, confidence])
+			state = STATE_PLAN_EXT
+		elif confidence >= CONF_ACT_THRESHOLD:
+			# Enough information to commit — plan toward the objective.
+			_log("Scan #%d complete — conf:%.2f >= %.2f threshold — committing to objective" % [
+				_recon_scans_done, confidence, CONF_ACT_THRESHOLD])
+			state = STATE_PLAN_OBJ
+		else:
+			# Still below confidence threshold: scout toward the objective direction
+			# while blending in, then scan again when in a better position.
+			_log("Scan #%d complete — conf:%.2f below threshold — scouting toward objective" % [
+				_recon_scans_done, confidence, CONF_ACT_THRESHOLD])
+			state = STATE_SCOUT
+
+# =============================================================================
+# Scout — move toward the objective while blending in, below confidence threshold
+# =============================================================================
+# Placeholder for 3b: the operative doesn't yet know enough to commit to an
+# objective action, so it moves cautiously toward the objective area, stays in
+# cover, and scans periodically. When confidence crosses CONF_ACT_THRESHOLD
+# it transitions to STATE_PLAN_OBJ; if danger rises it hides. The blend-in
+# behaviour (is_suspect=false, no overt acts) means guards treat it as a
+# civilian during this phase. Gaining information IS the operation right now.
+func _do_scout(world: Array) -> void:
+	# Already confident enough — commit.
+	if confidence >= CONF_ACT_THRESHOLD:
+		_log("Scout: conf %.2f reached threshold — committing to objective" % confidence)
+		state = STATE_PLAN_OBJ
+		return
+
+	# If danger is high, hide first.
+	var cur_d := _danger_score(pos.x, pos.y, world)
+	if _should_hide(cur_d):
+		times_hid += 1
+		hide_timer = 0
+		state = STATE_HIDE
+		return
+
+	# Periodically pause to scan (same cadence as mid-mission scans).
+	_steps_since_scan += 1
+	if _steps_since_scan >= SCAN_INTERVAL_STEPS:
+		_recon_ticks = 0
+		state = STATE_RECON
+		return
+
+	# Move toward the objective area along a safe, cover-hugging path.
+	# Use a high danger weight so the route avoids guards (still blending in,
+	# not yet committing to a dangerous approach).
+	if objective_pos == Vector2i(-1, -1):
+		return
+	if path.is_empty() or _path_step >= path.size():
+		path = _astar(pos, objective_pos, world, 4.0, 0.0)
+		_path_step = 0
+		if path.is_empty():
+			# No safe route yet — stand still and scan.
+			_recon_ticks = 0
+			state = STATE_RECON
+			return
+
+	# Cautious step: pause before open ground when confidence is low.
+	if _move_pause > 0:
+		_move_pause -= 1
+		return
+	if _path_step < path.size():
+		var next_tile := path[_path_step] as Vector2i
+		var next_d    := _danger_score(next_tile.x, next_tile.y, world)
+		if next_d > danger_path_limit * personality_risk:
+			# Too hot — re-route or scan from here.
+			path = []
+			_steps_since_scan = SCAN_INTERVAL_STEPS   # force a scan next tick
+			return
+		if not realtime_mode:
+			_step_to(next_tile, world)
+			_path_step += 1
+			if confidence < 0.30 and _path_step < path.size():
+				var ahead := path[_path_step] as Vector2i
+				if _tile_exposure(ahead.x, ahead.y, world) > 0.60:
+					_move_pause = randi_range(1, 3)
+
 
 # =============================================================================
 # Guard perception — mirrors the enemy belief system
@@ -1743,7 +1832,9 @@ func _astar(from_pos: Vector2i, to_pos: Vector2i, world: Array,
 	g_score[from_pos] = 0.0
 	_heap_push(open_set, {"pos": from_pos, "f": _h(from_pos, to_pos)})
 
-	const MAX_ITER: int = 1500   # guard against runaway searches on blocked maps
+	# Iteration cap scales with grid area so a long cross-region path (192²) doesn't
+	# bail out early. On the old 48² maps this was 1500; 192² needs up to ~12000.
+	var MAX_ITER: int = Constants.GRID_W * Constants.GRID_H * 0.45 as int
 	var iter: int       = 0
 
 	while not open_set.is_empty() and iter < MAX_ITER:
@@ -2011,16 +2102,16 @@ func _is_being_actively_hunted(world: Array) -> bool:
 			return true
 	return false
 
-# Returns true if any hunting or sweeping guard has LOS to the given tile.
-# Used to evaluate candidate escape tiles in _find_evade_target().
+# Returns true if a hunter the operative KNOWS ABOUT would have LOS to the given
+# tile. Uses believed hunting/sweeping guards (known_guards, populated only by the
+# operative's own sight/sound), NOT the full true patrol list — the operative can
+# only plan its escape around threats it has actually perceived. A hunter it has
+# never seen can still catch it (an honest surprise), which is the point.
 func _is_visible_to_hunter(gx: int, gy: int, world: Array) -> bool:
-	for p_obj in GameWorld.patrols:
-		var p := p_obj as PatrolAgent
-		if not p.is_alive():
+	for entry in known_guards:
+		if String((entry as Dictionary).get("alert", "")) not in ["hunting", "sweeping"]:
 			continue
-		if p.alert_state not in ["hunting", "sweeping"]:
-			continue
-		if LosSystem.has_los(gx, gy, p.x, p.y, world):
+		if LosSystem.has_los(gx, gy, int(entry["x"]), int(entry["y"]), world):
 			return true
 	return false
 

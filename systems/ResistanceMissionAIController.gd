@@ -1,6 +1,8 @@
 class_name ResistanceMissionAIController
 extends Node
 
+const _DebugSessionLogger = preload("res://systems/DebugSessionLogger.gd")
+
 # ============================================================================
 # Manages the AI simulation mode for the resistance operative.
 #
@@ -51,7 +53,10 @@ var res_cmd: ResistanceCommandSystem = null
 var _effects_3d: Node3D = null
 
 # ---- Bulk run state ---------------------------------------------------------
-const BULK_TIMEOUT_TICKS:   int = 280
+const BULK_TIMEOUT_TICKS_SMALL:  int = 280   # 48² single-biome maps
+const BULK_TIMEOUT_TICKS_REGION: int = 560   # 192² region — longer nav + extraction
+# Effective timeout selected at runtime based on world size.
+var BULK_TIMEOUT_TICKS: int = 280
 const TICKS_PER_FRAME_BULK: int = 12   # how fast bulk runs advance
 
 var _bulk_target:       int        = 10
@@ -73,6 +78,7 @@ var _guard_logger:         OccupierSimDataLogger      = null
 var _cmd_logger:           ResistanceCommandLogger    = null
 var _occupier_cmd_logger:  OccupierCommandLogger      = null
 var _mission_logger:       MissionDataLogger          = null
+var _debug_logger                                      = null   # DebugSessionLogger
 
 # ---- Debug display ----------------------------------------------------------
 var _debug_layer:  CanvasLayer
@@ -170,6 +176,10 @@ func _process(delta: float) -> void:
 		# Command system — proximity contacts and order issuance in bulk mode too.
 		_tick_resistance_command()
 
+		# Debug logger: lightweight per-tick behavioral sample.
+		if _debug_logger != null:
+			_debug_logger.record_tick(GameWorld, operative)
+
 		# Record this tick's decision point for every operative.
 		if _data_logger != null:
 			_data_logger.capture_tick(operative, _bulk_world, _sb_proxy)
@@ -217,11 +227,23 @@ func _process(delta: float) -> void:
 
 	_update_debug_display()
 
+func _on_strategic_turn_debug(_turn: int) -> void:
+	if sim_mode == "ai_bulk" and _debug_logger != null:
+		_debug_logger.record_strategic_turn(GameWorld)
+
 func _on_world_generated() -> void:
 	# Extra operatives are cleared on world reset; their bodies are removed too.
 	_clear_extra_operatives()
 	if sim_mode == "human":
 		return
+	# Scale timeout to world size — the 192² region needs a larger nav budget.
+	BULK_TIMEOUT_TICKS = BULK_TIMEOUT_TICKS_REGION \
+		if GameWorld.world_archetype == "region" else BULK_TIMEOUT_TICKS_SMALL
+	# Begin batch metadata on the very first world (after generate(), not reset_tactical).
+	if sim_mode == "ai_bulk" and _debug_logger != null and _bulk_current == 0:
+		_debug_logger.begin_batch(GameWorld)
+	if sim_mode == "ai_bulk" and _debug_logger != null:
+		_debug_logger.begin_episode(_bulk_current + 1)
 	_start_operative()
 
 func _on_post_tick(_tick: int) -> void:
@@ -408,6 +430,8 @@ func _end_run(result: String) -> void:
 	var record := _make_run_record(result)
 	_bulk_results.append(record)
 	_print_run_result(record)
+	if _debug_logger != null:
+		_debug_logger.end_episode(GameWorld, result, operative)
 
 	# Log run outcome into dataset (fills retroactive fields for all buffered ticks).
 	if _data_logger != null and operative != null:
@@ -464,8 +488,12 @@ func _end_run(result: String) -> void:
 
 func _begin_next_run() -> void:
 	_run_ended = false
-	GameWorld.generate()   # resets world; fires world_generated → _start_operative
-	# _start_operative sets up a fresh operative
+	# Reuse the existing world map — only reset tactical state (patrols, civilians,
+	# player, mission, campaign systems). Drops per-episode overhead from ~52 s to
+	# < 1 s on the 192² region. A full generate() is only called at the START of
+	# each bulk batch (in set_mode("ai_bulk")), so every new batch gets a fresh map.
+	GameWorld.reset_tactical()
+	# reset_tactical() emits world_generated → _start_operative automatically
 
 func _finish_bulk() -> void:
 	_print_bulk_summary()
@@ -524,6 +552,16 @@ func _finish_bulk() -> void:
 			GameWorld.log_event("[DATA] Mission dataset → %s  (%d records)" % [
 				out_mission.get_file(), n_mission])
 		_mission_logger = null
+
+	# Debug session log — compact JSON (behaviors, world usage, anomalies).
+	if _debug_logger != null:
+		var debug_path: String = _debug_logger.flush(label)
+		if debug_path != "":
+			print("Debug log → %s" % debug_path)
+			GameWorld.log_event("[DEBUG] Session log → %s" % debug_path.get_file())
+		_debug_logger = null
+		if GameWorld.strategic_turn.is_connected(_on_strategic_turn_debug):
+			GameWorld.strategic_turn.disconnect(_on_strategic_turn_debug)
 
 	bulk_complete.emit(_bulk_results)
 	_bulk_driving = false
@@ -633,7 +671,11 @@ func set_mode(new_mode: String) -> void:
 		_cmd_logger           = ResistanceCommandLogger.new()
 		_occupier_cmd_logger  = OccupierCommandLogger.new()
 		_mission_logger       = MissionDataLogger.new()
-		GameWorld.generate()   # first run
+		# Debug logger: compact JSON summary (world usage, behaviors, anomalies).
+		_debug_logger = _DebugSessionLogger.new()
+		if not GameWorld.strategic_turn.is_connected(_on_strategic_turn_debug):
+			GameWorld.strategic_turn.connect(_on_strategic_turn_debug)
+		GameWorld.generate()   # first run — also calls _debug_logger.begin_batch below
 		_bulk_driving = true
 
 ## Set how many squads of SQUAD_SIZE operatives run in the next session.

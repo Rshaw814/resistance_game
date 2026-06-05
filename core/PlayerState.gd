@@ -53,6 +53,12 @@ var is_in_cover: bool = false           # hugging an adjacent solid wall
 var cover_wall_pos: Vector2i = Vector2i(-1, -1)  # absolute tile of the wall
 var is_peeking: bool = false            # leaning out from cover (visible but partial cover)
 
+# Fog-of-war: like a civilian, an operative (including the player) BLENDS IN by
+# default — merely being seen doesn't mark them as a threat. Overt acts (firing,
+# a takedown seen, entering a restricted zone) set this true. Applies identically
+# to every operative; there is no privileged "main character".
+var is_suspect: bool = false
+
 func move_speed() -> float:
 	var base = Constants.PLAYER_MOVE_SPEED
 	var mult = Constants.WOUND_SPEED_MULT[clampi(wound_level, 0, 3)]

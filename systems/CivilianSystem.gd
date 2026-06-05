@@ -21,7 +21,7 @@ const WORK_TERRAINS: Dictionary = {
 const HOME_MAX_AREA: int = 4     # building clusters this small are homes
 const MAX_WORK_DIST:  int = 55    # a home must have a workplace within this range
 const POP_DIVISOR:    int = 2     # populate ~1 in N homes
-const POP_CAP:        int = 220   # hard cap on total civilians
+const POP_CAP:        int = 340   # hard cap on total civilians
 
 
 # Daily schedule windows (fractions of the day; placeholder until a real clock).
@@ -59,6 +59,17 @@ func tick(world: Array, civilians: Array) -> void:
 			continue
 		_update_civilian(c, world, tod)
 		_maybe_crossfire(c)
+	# Feed the normalcy map with where civilians actually are right now.
+	TrafficField.record(civilians, tod)
+
+
+# Lightweight schedule-only step (no threat/combat) — used to pre-warm the
+# traffic field by fast-forwarding civilian routines.
+func schedule_step(world: Array, civilians: Array, tod: float) -> void:
+	for c_obj in civilians:
+		var c = c_obj
+		if c.is_alive():
+			_schedule_move(c, world, tod)
 
 
 # A civilian next to a guard in an active hunt may be caught in a raid/crossfire.
@@ -91,13 +102,13 @@ func _update_civilian(c, world: Array, tod: float) -> void:
 		_schedule_move(c, world, tod)
 
 
-# Calm behaviour — follow the (jittered) daily schedule:
-#   work hours → workplace, evening → stroll outdoors, otherwise → home.
+# Calm behaviour: work during work hours, otherwise free time spent at a
+# personality-chosen destination (home / market / park / bar / church).
 func _schedule_move(c, world: Array, tod: float) -> void:
 	var phase: float = fmod(tod + c.commute_jitter + 1.0, 1.0)
 	var at := Vector2i(c.x, c.y)
 
-	# Day — go to work.
+	# Work hours — go to work.
 	if phase >= WORK_START and phase < WORK_END and c.work_tile != Vector2i(-1, -1):
 		if at == c.work_tile:
 			c.state = "at_work"
@@ -107,51 +118,122 @@ func _schedule_move(c, world: Array, tod: float) -> void:
 			_advance_along(c, world, c.work_tile)
 		return
 
-	# Evening — out and about, strolling the streets near home.
-	if phase >= LEISURE_START and phase < LEISURE_END:
-		_stroll(c, world)
+	# Free time — choose & travel to a destination, then linger there.
+	_free_time(c, world, phase)
+
+
+# Choose, travel to, and linger at a personality-driven leisure destination.
+const COMMUTE_CAP: int = 90   # give up on an unreachable/too-far venue after this
+
+func _free_time(c, world: Array, tod: float) -> void:
+	var at := Vector2i(c.x, c.y)
+	var dest: Vector2i = c.dest_tile if c.dest_tile.x >= 0 else c.home_tile
+	var arrived: bool = abs(at.x - dest.x) + abs(at.y - dest.y) <= 1
+
+	# Re-roll a destination when arrived & the stay has elapsed, when none is set,
+	# or when a commute has dragged on too long (unreachable / too far).
+	var reroll: bool = c.dest_tile.x < 0
+	if arrived:
+		c.dest_cd -= 1
+		c.commute_guard = 0
+		if c.dest_cd <= 0:
+			reroll = true
+	else:
+		c.commute_guard += 1
+		if c.commute_guard > COMMUTE_CAP:
+			reroll = true
+	if reroll:
+		c.dest_kind = _choose_destination(c, tod)
+		c.dest_tile = _dest_tile_for(c, c.dest_kind)
+		c.dest_cd   = randi_range(20, 50)   # how long they linger once there
+		c.commute_guard = 0
+		dest = c.dest_tile if c.dest_tile.x >= 0 else c.home_tile
+		arrived = abs(at.x - dest.x) + abs(at.y - dest.y) <= 1
+
+	if not arrived:
+		c.state = "commuting"
+		_advance_along(c, world, dest)
 		return
 
-	# Night — go home.
-	if at == c.home_tile:
-		c.state = "at_home"
-		c.path = []
-	else:
-		c.state = "commuting"
-		_advance_along(c, world, c.home_tile)
+	# At the destination — linger (market/park stay lively via local wander).
+	match c.dest_kind:
+		"market": c.state = "at_market"; _local_wander(c, world, dest)
+		"park":   c.state = "at_park";   _local_wander(c, world, dest)
+		"bar":    c.state = "at_bar";     c.path = []
+		"church": c.state = "at_church";  c.path = []
+		_:        c.state = "at_home";    c.path = []
 
 
-# Wander between random nearby street tiles — keeps civilians visible and active.
-func _stroll(c, world: Array) -> void:
-	c.state = "stroll"
+# Score destinations by personality × time-of-day appeal × randomness so each
+# civilian's choice varies by person and by occasion (non-deterministic).
+func _choose_destination(c, tod: float) -> String:
+	var day: int = int(GameWorld.sim_tick / GameWorld.DAY_TICKS)
+	var scores: Dictionary = {
+		"home": 0.30 + (1.0 - c.sociability) * 0.40 + randf() * 0.15
+	}
+	var jit := func() -> float: return 0.6 + randf() * 0.4
+	if not GameWorld.markets.is_empty():
+		scores["market"] = _appeal_market(tod) * c.sociability * jit.call()
+	if not GameWorld.parks.is_empty():
+		scores["park"] = _appeal_park(tod) * c.fitness * jit.call()
+	if not GameWorld.bars.is_empty():
+		scores["bar"] = _appeal_bar(tod) * c.drinking * jit.call()
+	if not GameWorld.churches.is_empty():
+		var churchy: float = c.religiousness * (1.0 if (day % 4) == c.church_day else 0.12)
+		scores["church"] = _appeal_church(tod) * churchy * jit.call()
+	var best: String = "home"
+	var best_v: float = -1.0
+	for k in scores:
+		if scores[k] > best_v:
+			best_v = scores[k]; best = k
+	return best
+
+
+# Time-of-day appeal curves (0–1) per destination type.
+func _appeal_market(tod: float) -> float:
+	return 1.0 if (tod >= 0.30 and tod < 0.65) else 0.2
+func _appeal_park(tod: float) -> float:
+	return 1.0 if (tod >= 0.30 and tod < 0.62) else 0.15
+func _appeal_bar(tod: float) -> float:
+	return 1.0 if (tod >= 0.72 or tod < 0.06) else 0.1   # nightlife
+func _appeal_church(tod: float) -> float:
+	return 1.0 if (tod >= 0.28 and tod < 0.45) else 0.1
+
+
+func _dest_tile_for(c, kind: String) -> Vector2i:
+	match kind:
+		"market": return _nearest_place(c.home_tile, GameWorld.markets)
+		"park":   return _nearest_place(c.home_tile, GameWorld.parks)
+		"bar":    return _nearest_place(c.home_tile, GameWorld.bars)
+		"church": return _nearest_place(c.home_tile, GameWorld.churches)
+		_:        return c.home_tile
+
+
+func _nearest_place(from: Vector2i, list: Array) -> Vector2i:
+	var best := Vector2i(-1, -1)
+	var best_d: int = 1 << 30
+	for p_obj in list:
+		var p: Vector2i = p_obj
+		var d: int = abs(p.x - from.x) + abs(p.y - from.y)
+		if d < best_d:
+			best_d = d; best = p
+	return best
+
+
+# Wander within ~4 tiles of a plaza centre so market/park visitors stay lively.
+func _local_wander(c, world: Array, center: Vector2i) -> void:
 	var at := Vector2i(c.x, c.y)
 	if at == c.wander_target or c.wander_target.x < 0:
 		if c.wander_cd > 0:
 			c.wander_cd -= 1
-			return   # pausing at a spot (window-shopping)
-		c.wander_target = _pick_wander(world, c)
-		c.wander_cd = randi_range(4, 12)
+			return
+		for _i in range(8):
+			var n := Vector2i(clampi(center.x + randi_range(-4, 4), 0, GameWorld.width - 1),
+				clampi(center.y + randi_range(-4, 4), 0, GameWorld.height - 1))
+			if (world[n.y][n.x] as Tile).is_passable():
+				c.wander_target = n; break
+		c.wander_cd = randi_range(3, 8)
 	_advance_along(c, world, c.wander_target)
-
-
-# Pick a random reachable street tile within WANDER_R of home (prefers roads).
-func _pick_wander(world: Array, c) -> Vector2i:
-	var base: Vector2i = c.home_tile
-	var fallback := base
-	for _i in range(10):
-		var rx: int = base.x + randi_range(-WANDER_R, WANDER_R)
-		var ry: int = base.y + randi_range(-WANDER_R, WANDER_R)
-		if rx < 0 or rx >= GameWorld.width or ry < 0 or ry >= GameWorld.height:
-			continue
-		var t := world[ry][rx] as Tile
-		if not t.is_passable():
-			continue
-		if t.terrain == "road":
-			return Vector2i(rx, ry)        # streets are ideal
-		if fallback == base:
-			fallback = Vector2i(rx, ry)
-	return fallback
-
 
 # =============================================================================
 # Threat perception + response (Phase 3)
@@ -385,6 +467,104 @@ func populate(world: Array, out_civilians: Array, w: int, h: int,
 		for c_obj in members:
 			var c = c_obj
 			c.family = fam_ids.filter(func(fid): return fid != c.id)
+
+	# Build the static social network + seed/diffuse political support.
+	_build_social(out_civilians)
+	# Macro meter reflects the seeded population (mean support → 0..1).
+	var tot: float = 0.0
+	for c_obj in out_civilians:
+		tot += c_obj.support
+	if not out_civilians.is_empty():
+		GameWorld.resistance_support = clampf((tot / out_civilians.size() + 1.0) * 0.5, 0.0, 1.0)
+
+
+# =============================================================================
+# Social network + support (static, built once at world-gen)
+# =============================================================================
+
+const FRIEND_HOME_RADIUS: int = 16   # neighbours within this many tiles befriend
+const FRIENDS_PER_CIV:    int = 4    # extra (non-family) friends
+const SEED_FRACTION:      float = 0.10   # share of civilians with a strong opinion
+const SEED_POS_BIAS:      float = 0.55   # of seeds, fraction that are pro-resistance
+const DIFFUSE_ITERS:      int   = 4
+const DIFFUSE_BLEND:      float = 0.40   # how far each civ moves toward friends' mean
+
+func _build_social(civs: Array) -> void:
+	if civs.is_empty():
+		return
+	# civs[i].id == i (populate appends sequentially), so id indexes directly.
+
+	# 1. Friends = family + nearest non-family neighbours (symmetric).
+	for c_obj in civs:
+		(c_obj as Object).friends = (c_obj.family as Array).duplicate()
+	for i in range(civs.size()):
+		var c = civs[i]
+		var cand: Array = []
+		for j in range(civs.size()):
+			if j == i or civs[j].home_tile == c.home_tile:
+				continue
+			var d: int = abs(civs[j].home_tile.x - c.home_tile.x) \
+				+ abs(civs[j].home_tile.y - c.home_tile.y)
+			if d <= FRIEND_HOME_RADIUS:
+				cand.append([d, j])
+		cand.sort_custom(func(a, b): return a[0] < b[0])
+		for k in range(mini(FRIENDS_PER_CIV, cand.size())):
+			var jid: int = cand[k][1]
+			if not c.friends.has(jid):
+				c.friends.append(jid)
+			if not civs[jid].friends.has(c.id):
+				civs[jid].friends.append(c.id)
+
+	# 2. Seed sparse, strong opinions; everyone else starts neutral.
+	var is_seed: Array = []
+	for _i in range(civs.size()): is_seed.append(false)
+	var order: Array = range(civs.size())
+	order.shuffle()
+	var seed_n: int = int(civs.size() * SEED_FRACTION)
+	for s in range(seed_n):
+		var idx: int = order[s]
+		is_seed[idx] = true
+		if randf() < SEED_POS_BIAS:
+			civs[idx].support = randf_range(0.6, 1.0)    # strong supporter
+		else:
+			civs[idx].support = randf_range(-1.0, -0.6)   # strong opposer
+
+	# 3. Diffuse opinions outward along the network (seeds stay fixed as anchors).
+	for _it in range(DIFFUSE_ITERS):
+		var next: Array = []
+		for i in range(civs.size()):
+			if is_seed[i] or civs[i].friends.is_empty():
+				next.append(civs[i].support)
+				continue
+			var sum: float = 0.0
+			for fid in civs[i].friends:
+				sum += civs[fid].support
+			var mean_f: float = sum / float(civs[i].friends.size())
+			next.append(lerpf(civs[i].support, mean_f, DIFFUSE_BLEND))
+		for i in range(civs.size()):
+			civs[i].support = clampf(next[i], -1.0, 1.0)
+
+
+# Average political support of civilians whose homes are near `tile` (for siting
+# safehouses in friendly, quiet neighbourhoods).  Returns 0 if none nearby.
+func support_near(tile: Vector2i, radius: int = 18) -> float:
+	var sum: float = 0.0
+	var n: int = 0
+	for c_obj in GameWorld.civilians:
+		var c = c_obj
+		if abs(c.home_tile.x - tile.x) + abs(c.home_tile.y - tile.y) <= radius:
+			sum += c.support
+			n += 1
+	return (sum / float(n)) if n > 0 else 0.0
+
+
+# Civilians sympathetic enough to approach for recruitment (support ≥ threshold).
+func recruitable(threshold: float = 0.45) -> Array:
+	var out: Array = []
+	for c_obj in GameWorld.civilians:
+		if c_obj.is_alive() and c_obj.support >= threshold:
+			out.append(c_obj)
+	return out
 
 
 # =============================================================================

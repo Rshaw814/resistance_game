@@ -13,6 +13,12 @@ var patrol_id: int
 var _agent_ref: PatrolAgent = null
 var _mat: StandardMaterial3D
 var _target: Vector3
+# Breadcrumb trail of tile centres the guard has stepped through — walked in
+# order so the body follows the actual (wall-respecting) grid path instead of
+# beelining through buildings toward a far target.
+var _crumbs:    Array    = []
+var _last_tile: Vector2i = Vector2i(-9999, -9999)
+const CRUMB_MAX: int = 16
 var _alert_state: String = "patrol"
 var _facing_dx: int = 1
 var _facing_dy: int = 0
@@ -62,8 +68,17 @@ func setup(agent: PatrolAgent) -> void:
 	_build_debug_marker()
 
 	var ts = Constants.TILE_SIZE
-	position = Vector3(agent.x * ts + ts * 0.5, 0.75, agent.y * ts + ts * 0.5)
+	position = Vector3(agent.x * ts + ts * 0.5,
+		_ground_y(agent.x, agent.y) + 0.75, agent.y * ts + ts * 0.5)
 	_target  = position
+
+
+# Terrain surface height at a tile (matches the rendered ground); 0 if World3D
+# isn't available yet.
+func _ground_y(gx: int, gy: int) -> float:
+	if GameWorld.world_3d != null:
+		return GameWorld.world_3d.ground_surface_y(gx, gy)
+	return 0.0
 
 	_refresh_label()
 	_refresh_cone()
@@ -139,8 +154,14 @@ func update(agent: PatrolAgent) -> void:
 	_agent_y      = agent.y
 
 	var ts = Constants.TILE_SIZE
-	# Keep current position.y so the crouch lerp in _process isn't overridden
-	_target = Vector3(agent.x * ts + ts * 0.5, position.y, agent.y * ts + ts * 0.5)
+	# Drop a breadcrumb whenever the guard steps to a new tile (its grid path is
+	# wall-respecting, so following the trail never crosses a building).
+	var tile := Vector2i(agent.x, agent.y)
+	if tile != _last_tile:
+		_last_tile = tile
+		_crumbs.append(Vector3(tile.x * ts + ts * 0.5, 0.0, tile.y * ts + ts * 0.5))
+		if _crumbs.size() > CRUMB_MAX:
+			_crumbs.pop_front()
 
 	_mat.albedo_color = _state_color(_alert_state)
 	visible = agent.is_alive()
@@ -155,39 +176,38 @@ func _process(delta: float) -> void:
 	if not visible:
 		return
 
-	# Movement steers toward the logical target waypoint.  XZ uses DIRECT
-	# movement (the grid AI already produces a wall-avoiding route, and waypoints
-	# are reachable in a straight line) — no NavigationAgent3D dependency, which
-	# is what stalled guards in the region world (its huge async navmesh left the
-	# path query degenerate).  The nav agent is kept only for floor Y (stairs).
+	# XZ follows the breadcrumb trail (the guard's actual traced path tiles), so
+	# the body never cuts through buildings toward a far target.  The nav agent is
+	# kept only for floor Y (stair climbing while hunting).
+	var ts: float = Constants.TILE_SIZE
+	var tgt_floor_y: float = 0.0
 	if _agent_ref != null:
-		var logical: Vector2i = _agent_ref.get_logical_target()
-		var ts: float = Constants.TILE_SIZE
-		var tgt_floor_y: float = 0.0
 		if _alert_state == "hunting":
 			tgt_floor_y = maxf(GameWorld.player_body_3d_y - 0.88, 0.0)
 		else:
 			var bfloor: int = _agent_ref.belief.belief_floor
 			if bfloor > 0 and bfloor < GameWorld.floor_heights.size():
 				tgt_floor_y = float(GameWorld.floor_heights[bfloor])
-		_target = Vector3(logical.x * ts + ts * 0.5, tgt_floor_y, logical.y * ts + ts * 0.5)
 
-	# Keep the nav agent's destination roughly in sync (used for stair Y only).
-	if _nav_agent.target_position.distance_to(_target) > 0.3:
-		_nav_agent.target_position = _target
+	# Next XZ goal = front breadcrumb (else hold position).
+	var goal := Vector3(position.x, 0.0, position.z)
+	if not _crumbs.is_empty():
+		goal = _crumbs[0]
+	_nav_agent.target_position = Vector3(goal.x, tgt_floor_y, goal.z)
 
-	# Direct XZ movement toward the logical target waypoint.
-	var to_target = Vector3(_target.x - position.x, 0.0, _target.z - position.z)
+	var to_target = Vector3(goal.x - position.x, 0.0, goal.z - position.z)
 	var dist      = to_target.length()
-	var move_dir  = Vector3.ZERO   # actual 3D movement direction this frame
+	var move_dir  = Vector3.ZERO
 
 	if dist > 0.04:
 		var speed: float = SPEED.get(_alert_state, 2.0)
 		var dir: Vector3 = to_target.normalized()
 		var step = dir * speed * delta
 		if step.length() >= dist:
-			position.x = _target.x
-			position.z = _target.z
+			position.x = goal.x
+			position.z = goal.z
+			if not _crumbs.is_empty():
+				_crumbs.pop_front()   # reached this breadcrumb; advance
 		else:
 			position.x += step.x
 			position.z += step.z
@@ -212,9 +232,23 @@ func _process(delta: float) -> void:
 	# when the navmesh has no path yet (e.g. the region's async bake is still in
 	# progress) get_next_path_position() returns our own body position, and
 	# trusting its Y would add stand_h every frame → the guard floats away.
-	var stand_h: float = 0.33 if _is_crouching else 0.75
-	var surface_y: float = position.y - stand_h   # hold current surface by default
-	if not _nav_agent.is_navigation_finished():
+	# Body origin sits ~0.75 m above the feet, so keep the node 0.75 above the
+	# surface in every stance — dropping it for crouch buries the legs.
+	# (Crouch is conveyed by the agent's state/animation, not by sinking.)
+	var stand_h: float = 0.75
+	# Default: sit on the terrain surface at the guard's current tile (so guards
+	# follow hills and never sink underground on elevated ground).  A genuine
+	# nav waypoint ahead overrides it (for stair climbing).
+	# Sample the ground at the body's ACTUAL position (continuous) so it follows
+	# slopes smoothly while moving instead of floating/sinking between tiles.
+	var surface_y: float = position.y - stand_h
+	if GameWorld.world_3d != null:
+		surface_y = GameWorld.world_3d.ground_surface_y_world(position.x, position.z)
+	# Only consult the navmesh for Y while actively chasing (the one time stair
+	# climbing matters) and only when the world actually has upper floors.  This
+	# skips the per-frame NavigationServer query for every patrolling guard.
+	if _alert_state in ["hunting", "sweeping"] and GameWorld.floor_heights.size() > 1 \
+			and not _nav_agent.is_navigation_finished():
 		var np := _nav_agent.get_next_path_position()
 		var horiz: float = Vector2(np.x - global_position.x,
 								   np.z - global_position.z).length()

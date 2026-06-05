@@ -64,6 +64,10 @@ func _ready() -> void:
 	add_child(_effects_3d)
 	_setup_overlay()
 	_setup_mission_overlay()
+	_setup_loading_overlay()
+	GameWorld.generation_progress.connect(_on_generation_progress)
+	_strategic_overlay = preload("res://scenes/StrategicOverlay.gd").new()
+	add_child(_strategic_overlay)
 
 	# AI simulation controller — added as a child so it gets _ready/_process.
 	_ai_ctrl = ResistanceMissionAIController.new()
@@ -86,7 +90,64 @@ func _ready() -> void:
 	_position_strategic_cam()
 	GameWorld.log_event("[AI] Keys: N=num_squads(1-3)  I=ai_view  B=bulk×10  Y=overtake×10  J=add_op  (human mode active)")
 
+var _strategic_overlay = null
+var _loading_layer: CanvasLayer = null
+var _loading_bar:   ProgressBar = null
+var _loading_label: Label       = null
+
+func _setup_loading_overlay() -> void:
+	_loading_layer = CanvasLayer.new()
+	_loading_layer.layer = 200   # above everything
+	add_child(_loading_layer)
+
+	var bg := ColorRect.new()
+	bg.color = Color(0.04, 0.05, 0.07, 1.0)
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_loading_layer.add_child(bg)
+
+	var box := VBoxContainer.new()
+	box.set_anchors_preset(Control.PRESET_CENTER)
+	box.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	box.grow_vertical   = Control.GROW_DIRECTION_BOTH
+	box.custom_minimum_size = Vector2(460, 0)
+	box.add_theme_constant_override("separation", 14)
+	_loading_layer.add_child(box)
+
+	var title := Label.new()
+	title.text = "GENERATING WORLD"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 28)
+	title.add_theme_color_override("font_color", Color(0.85, 0.88, 0.95))
+	box.add_child(title)
+
+	_loading_bar = ProgressBar.new()
+	_loading_bar.min_value = 0.0
+	_loading_bar.max_value = 1.0
+	_loading_bar.value     = 0.0
+	_loading_bar.custom_minimum_size = Vector2(0, 22)
+	_loading_bar.show_percentage = true
+	box.add_child(_loading_bar)
+
+	_loading_label = Label.new()
+	_loading_label.text = "Starting…"
+	_loading_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_loading_label.add_theme_color_override("font_color", Color(0.70, 0.74, 0.82))
+	box.add_child(_loading_label)
+
+	_loading_layer.visible = true   # visible from boot until first world_generated
+
+func _on_generation_progress(frac: float, label: String) -> void:
+	if _loading_layer == null:
+		return
+	_loading_layer.visible = frac < 1.0
+	if _loading_bar != null:
+		_loading_bar.value = frac
+	if _loading_label != null:
+		_loading_label.text = label
+
 func _on_world_generated() -> void:
+	if _loading_layer != null:
+		_loading_layer.visible = false
 	_position_strategic_cam()
 	if _tactical:
 		_set_tactical(false)
@@ -255,9 +316,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_R:
 			SimulationRunner.pause()
 			_set_tactical(false)
-			GameWorld.generate()
+			await GameWorld.generate()
 			if _ai_ctrl == null or _ai_ctrl.sim_mode == "human":
 				SimulationRunner.unpause()
+		KEY_M:
+			if _strategic_overlay != null:
+				_strategic_overlay.toggle()
 		KEY_E: _try_interact()
 		KEY_K: _try_takedown()
 		KEY_T: _try_throw_rock()
@@ -318,7 +382,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				GameWorld.log_event("[AI] World archetype -> %s (regenerating)." % GameWorld.world_archetype)
 				SimulationRunner.pause()
 				_set_tactical(false)
-				GameWorld.generate()
+				await GameWorld.generate()
 				if _ai_ctrl == null or _ai_ctrl.sim_mode == "human":
 					SimulationRunner.unpause()
 

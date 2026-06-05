@@ -7,10 +7,83 @@ var _roofs:      Array      = []  # [{node: MeshInstance3D, tiles: Array[Vector2
 var _intel_item: MeshInstance3D = null
 var _street_lights: Array   = []  # [{light: OmniLight3D, mat: StandardMaterial3D}]
 var _lights_on:  bool       = false
+# Interior building lights — many citywide, so only those near the player stay
+# energised (the rest are zeroed). See _cull_interior_lights().
+var _interior_lights: Array = []  # [{light: OmniLight3D, energy: float}]
+# Tree instance transforms, accumulated during _make_tiles() and flushed into a
+# few MultiMeshInstance3D nodes (one draw call each) instead of 2 MeshInstances
+# per tree — forests/parks would otherwise spawn thousands of nodes.
+var _tree_trunk_xf:    Array = []  # Array[Transform3D]
+var _tree_foliage_l_xf: Array = [] # light foliage
+var _tree_foliage_d_xf: Array = [] # dark foliage
+
+# ---- Building geometry batching ---------------------------------------------
+# Each building used to emit ~16 separate StaticBody3D + MeshInstance3D for its
+# walls/slabs — citywide that's thousands of physics bodies and draw calls (the
+# dominant perf cost). While a cluster renders we batch all wall/slab boxes into
+# ONE StaticBody3D (many CollisionShape children) plus one merged MeshInstance3D
+# per material. Visual-only boxes batch into the mesh but skip collision.
+var _batch_active: bool = false
+var _batch_st:     Dictionary = {}   # material -> SurfaceTool (merged visual mesh)
+var _batch_shapes: Array      = []   # [{xf: Transform3D, size: Vector3}] solid collision
+
+func _begin_batch() -> void:
+	_batch_active = true
+	_batch_st.clear()
+	_batch_shapes.clear()
+
+func _batch_box(xf: Transform3D, size: Vector3, mat: StandardMaterial3D, solid: bool) -> void:
+	var st: SurfaceTool = _batch_st.get(mat)
+	if st == null:
+		st = SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		_batch_st[mat] = st
+	var bm := BoxMesh.new()
+	bm.size = size
+	st.append_from(bm, 0, xf)
+	if solid:
+		_batch_shapes.append({"xf": xf, "size": size})
+
+# Convenience for axis-aligned boxes (no rotation).
+func _batch_add_box(pos: Vector3, size: Vector3, mat: StandardMaterial3D, solid: bool) -> void:
+	_batch_box(Transform3D(Basis(), pos), size, mat, solid)
+
+func _flush_batch() -> void:
+	_batch_active = false
+	# Merged visual meshes — one MeshInstance3D per material.
+	for mat in _batch_st:
+		var st: SurfaceTool = _batch_st[mat]
+		var mesh := st.commit()
+		mesh.surface_set_material(0, mat)
+		var mi := MeshInstance3D.new()
+		mi.mesh = mesh
+		add_child(mi)
+	# Single collision body holding every solid box's shape.
+	if not _batch_shapes.is_empty():
+		var body := StaticBody3D.new()
+		body.add_to_group("nav_source")
+		for s in _batch_shapes:
+			var cs := CollisionShape3D.new()
+			var bsh := BoxShape3D.new()
+			bsh.size = s["size"]
+			cs.shape = bsh
+			cs.transform = s["xf"]
+			body.add_child(cs)
+		add_child(body)
+	_batch_st.clear()
+	_batch_shapes.clear()
 
 # Set before rendering each building cluster or terrain tile so all leaf
 # geometry functions (_make_wall_box, _make_slab_piece, _make_box) automatically
 # sit at the correct world-space elevation without parameter threading.
+#
+# IMPORTANT: the y argument you pass to those leaf helpers is LOCAL (relative to
+# the building pad). They add _terrain_y for you. NEVER pass `... + _terrain_y`
+# into them or it gets counted twice and the geometry floats on sloped sites.
+# Pieces added with add_child() directly (spire, beacon, decals) DO need to add
+# _terrain_y manually. This is a shared mutable set/reset around each cluster in
+# _make_tiles(); rendering is strictly sequential so nested renders must not
+# stomp it.
 var _terrain_y: float = 0.0
 
 # Single source of truth for ground elevation. Corner height field, indexed
@@ -27,6 +100,7 @@ const _STRUCTURE_TERRAINS: Dictionary = {
 	"prison": true, "warehouse": true, "container": true, "fence": true,
 	"watchtower": true, "silo": true, "radio_mast": true,
 	"town_hall": true, "church": true, "police": true, "clinic": true,
+	"bar": true,
 }
 
 # ---- Lifecycle ---------------------------------------------------------------
@@ -44,10 +118,35 @@ func _ready() -> void:
 func ground_surface_y(gx: int, gy: int) -> float:
 	return _ground_y(gx, gy)
 
+
+## Public: continuous ground height at an arbitrary WORLD (x,z), bilinearly
+## interpolated from the corner field — exactly the rendered mesh surface.  Use
+## this for moving agents so they follow slopes smoothly instead of floating /
+## sinking between tile centres.
+func ground_surface_y_world(wx: float, wz: float) -> float:
+	if _corner_h.is_empty():
+		return 0.0
+	var gw: int = GameWorld.width
+	var gh: int = GameWorld.height
+	var fx: float = clampf(wx / TS, 0.0, float(gw))
+	var fz: float = clampf(wz / TS, 0.0, float(gh))
+	var x0: int = int(floor(fx)); var z0: int = int(floor(fz))
+	var x1: int = mini(x0 + 1, gw); var z1: int = mini(z0 + 1, gh)
+	var tx: float = fx - x0; var tz: float = fz - z0
+	var h00: float = (_corner_h[z0] as Array)[x0]
+	var h10: float = (_corner_h[z0] as Array)[x1]
+	var h01: float = (_corner_h[z1] as Array)[x0]
+	var h11: float = (_corner_h[z1] as Array)[x1]
+	return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), tz)
+
 func _rebuild() -> void:
 	_roofs.clear()
 	_intel_item = null
 	_street_lights.clear()
+	_interior_lights.clear()
+	_tree_trunk_xf.clear()
+	_tree_foliage_l_xf.clear()
+	_tree_foliage_d_xf.clear()
 	for child in get_children():
 		child.queue_free()
 	_compute_corner_heights()   # must run first — everything else reads it
@@ -55,11 +154,23 @@ func _rebuild() -> void:
 	_make_terrain_mesh()
 	_make_escape_zone()
 	_make_tiles()
+	_flush_trees()
 	_make_street_lights()
 
-func _process(_delta: float) -> void:
+var _light_cull_accum: float = 0.0
+
+func _process(delta: float) -> void:
 	if GameWorld.player == null:
 		return
+
+	# Re-cull street lights to the player a few times a second (cheap; follows
+	# the player so the lit set moves with them at night).
+	_light_cull_accum += delta
+	if _light_cull_accum >= 0.4:
+		_light_cull_accum = 0.0
+		if _lights_on:
+			_cull_lights()
+		_cull_interior_lights()
 
 	# Hide objective item once picked up / bomb planted
 	if _intel_item != null and GameWorld.mission_state != "searching":
@@ -243,6 +354,7 @@ const _GROUND_UNDER: Dictionary = {
 	"rubble":     "open",     "forest":     "open",
 	"town_hall":  "open",     "church":     "open",
 	"police":     "open",     "clinic":     "open",
+	"bar":        "open",     "park":       "open",
 }
 
 func _ground_color(terrain: String) -> Color:
@@ -354,17 +466,20 @@ func _make_tiles() -> void:
 				if not visited.has(k):
 					var cl = _find_cluster(tile.x, tile.y, visited)
 					_terrain_y = _cluster_base_y(cl.tx, cl.ty, cl.w, cl.h)
+					_begin_batch()
 					if cl.w >= 4 and cl.h >= 4:
 						_make_command_building(cl.tx, cl.ty, cl.w, cl.h)
 					else:
 						_make_house(cl.tx, cl.ty, cl.w, cl.h)
+					_flush_batch()
 					_terrain_y = 0.0
 			elif tile.terrain in ["armory", "barracks", "prison", "warehouse",
-					"town_hall", "church", "police", "clinic"]:
+					"town_hall", "church", "police", "clinic", "bar"]:
 				var k = _key(tile.x, tile.y)
 				if not visited.has(k):
 					var cl = _find_cluster_typed(tile.x, tile.y, tile.terrain, visited)
 					_terrain_y = _cluster_base_y(cl.tx, cl.ty, cl.w, cl.h)
+					_begin_batch()
 					match tile.terrain:
 						"armory":    _make_armory(cl.tx, cl.ty, cl.w, cl.h)
 						"barracks":  _make_barracks(cl.tx, cl.ty, cl.w, cl.h)
@@ -373,7 +488,9 @@ func _make_tiles() -> void:
 						"town_hall": _make_civic(cl.tx, cl.ty, cl.w, cl.h, "town_hall")
 						"police":    _make_civic(cl.tx, cl.ty, cl.w, cl.h, "police")
 						"clinic":    _make_civic(cl.tx, cl.ty, cl.w, cl.h, "clinic")
+						"bar":       _make_civic(cl.tx, cl.ty, cl.w, cl.h, "bar")
 						"church":    _make_church(cl.tx, cl.ty, cl.w, cl.h)
+					_flush_batch()
 					_terrain_y = 0.0
 			else:
 				_make_terrain_tile(tile)
@@ -410,6 +527,10 @@ func _make_terrain_tile(tile: Tile) -> void:
 		"radio_mast": _make_radio_mast(cx, cz)
 		# Grain silo: tall narrow cylinder with dome cap.
 		"silo":       _make_silo(cx, cz)
+		# Market: scattered canopied booths over a walkable plaza.
+		"market":     _make_market_booth(tile.x, tile.y, cx, cz)
+		# Park: green space with occasional trees/benches.
+		"park":       _make_park_prop(tile.x, tile.y, cx, cz)
 	_terrain_y = 0.0
 
 # ---- Cluster detection -------------------------------------------------------
@@ -450,12 +571,16 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 	var hw  = bw * 0.5
 	var hd  = bd * 0.5
 	var wt  = 0.28
-	var wh  = 2.5 + (w + h - 2) * 0.25
 	var dw  = 1.6
 	var dh  = 2.1
-	var mat = _mats["building"]
 	var door = _pick_door_dir(tx, ty, w, h)
 	var stories: int = (_tile_at(tx, ty).stories if _tile_at(tx, ty) != null else 1)
+	# Dense (3+ story) clusters render as taller concrete/glass commercial mid-rises
+	# so downtown reads differently from the suburban houses around it.
+	var commercial: bool = stories >= 3
+	var wh: float = (3.4 + (stories - 1) * 0.9) if commercial else (2.5 + (w + h - 2) * 0.25)
+	var mat = _mats["commercial"] if commercial else _mats["building"]
+	var roof_mat: StandardMaterial3D = _mats["commercial_roof"] if commercial else _mats["house_roof"]
 
 	_wall_with_windows(cx,                 cz - hd + wt * 0.5, 0.0, wh, wt, bw, true,  door == 0, dw, dh, mat)
 	_wall_with_windows(cx,                 cz + hd - wt * 0.5, 0.0, wh, wt, bw, true,  door == 2, dw, dh, mat)
@@ -477,7 +602,7 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 			tile_set.append(Vector2i(tx + xi, ty + yi))
 
 	if stories >= 2:
-		var mat2: StandardMaterial3D = _mats["building"]
+		var mat2: StandardMaterial3D = mat
 		var floor2_y: float = wh + 0.14
 		# Staircase — near east wall, or near west wall if east has the door
 		var s_rise:     float = floor2_y - 0.14 * cos(deg_to_rad(40.0))
@@ -504,7 +629,7 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 		var ri    = MeshInstance3D.new()
 		var rmesh = BoxMesh.new()
 		rmesh.size     = Vector3(bw + 0.04, 0.12, bd + 0.04)
-		rmesh.material = _mats["house_roof"]
+		rmesh.material = roof_mat
 		ri.mesh     = rmesh
 		ri.position = Vector3(cx, wh + 0.06 + _terrain_y, cz)
 		add_child(ri)
@@ -514,7 +639,7 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 		var ri    = MeshInstance3D.new()
 		var rmesh = BoxMesh.new()
 		rmesh.size     = Vector3(bw + 0.04, 0.12, bd + 0.04)
-		rmesh.material = _mats["house_roof"]
+		rmesh.material = roof_mat
 		ri.mesh        = rmesh
 		ri.position    = Vector3(cx, wh + 0.06 + _terrain_y, cz)
 		add_child(ri)
@@ -527,7 +652,7 @@ func _make_house(tx: int, ty: int, w: int, h: int) -> void:
 
 func _pick_door_dir(tx: int, ty: int, w: int, h: int) -> int:
 	var walkable = {"open": true, "road": true, "alley": true, "market": true,
-		"concrete": true, "dirt": true, "field": true, "avenue": true}
+		"concrete": true, "dirt": true, "field": true, "avenue": true, "park": true}
 	var open_dirs: Array = []
 
 	if ty > 0:
@@ -637,8 +762,41 @@ func _wall_with_windows(wx: float, wz: float, base_y: float, height: float,
 			if along_x: _make_wall_box(wx + off, lc, wz, win_w, lin_h, wt, mat)
 			else:        _make_wall_box(wx, lc, wz + off, wt, lin_h, win_w, mat)
 
+		# Glass pane filling the opening (visual only) so the hole reads as a window
+		# rather than a gap you can see straight through. Sits centred in the wall
+		# thickness; the dark-glass material already gives it a framed look.
+		var pane_cy: float = win_sill + win_h * 0.5
+		var gsize: Vector3 = Vector3(win_w, win_h, wt * 0.5) if along_x else Vector3(wt * 0.5, win_h, win_w)
+		var gpos:  Vector3 = Vector3(wx + off, pane_cy + _terrain_y, wz) if along_x \
+			else Vector3(wx, pane_cy + _terrain_y, wz + off)
+		if _batch_active:
+			_batch_add_box(gpos, gsize, _mats["window"], false)
+		else:
+			var glass := MeshInstance3D.new()
+			var gbm   := BoxMesh.new()
+			gbm.size     = gsize
+			gbm.material = _mats["window"]
+			glass.mesh   = gbm
+			glass.position = gpos
+			add_child(glass)
+
 func _make_wall_box(wx: float, wy: float, wz: float,
-		sx: float, sy: float, sz: float, mat: StandardMaterial3D) -> void:
+		sx: float, sy: float, sz: float, mat: StandardMaterial3D,
+		solid: bool = true) -> void:
+	# solid=false → purely visual (no collision body, no nav_source). Use for
+	# decorative pieces well above head height (silo cap, radio crossarms, bars).
+	if _batch_active:
+		_batch_add_box(Vector3(wx, wy + _terrain_y, wz), Vector3(sx, sy, sz), mat, solid)
+		return
+	if not solid:
+		var dmi = MeshInstance3D.new()
+		var dbm = BoxMesh.new()
+		dbm.size     = Vector3(sx, sy, sz)
+		dbm.material = mat
+		dmi.mesh     = dbm
+		dmi.position = Vector3(wx, wy + _terrain_y, wz)
+		add_child(dmi)
+		return
 	var body = StaticBody3D.new()
 	body.add_to_group("nav_source")
 	var cs  = CollisionShape3D.new()
@@ -658,6 +816,9 @@ func _make_wall_box(wx: float, wy: float, wz: float,
 func _make_slab_piece(wx: float, wz: float, sx: float, sz: float,
 		center_y: float, slab_t: float, mat: StandardMaterial3D) -> void:
 	if sx <= 0.01 or sz <= 0.01:
+		return
+	if _batch_active:
+		_batch_add_box(Vector3(wx, center_y + _terrain_y, wz), Vector3(sx, slab_t, sz), mat, true)
 		return
 	var body = StaticBody3D.new()
 	body.add_to_group("nav_source")
@@ -696,10 +857,10 @@ func _make_radio_mast(cx: float, cz: float) -> void:
 	_make_box(cx, cz, 0.22, 13.0, 0.22, mat, true)
 
 	# Upper crossarm at 11.5 m  (2.8 m span, visual only)
-	_make_wall_box(cx, 11.5, cz, 2.8, 0.14, 0.14, mat)
+	_make_wall_box(cx, 11.5, cz, 2.8, 0.14, 0.14, mat, false)
 
 	# Lower crossarm at 6 m  (1.6 m span, visual only)
-	_make_wall_box(cx, 6.0, cz, 1.6, 0.12, 0.12, mat)
+	_make_wall_box(cx, 6.0, cz, 1.6, 0.12, 0.12, mat, false)
 
 	# Red beacon at the very top — unshaded emissive so it reads at distance
 	var beacon_mat := StandardMaterial3D.new()
@@ -727,15 +888,110 @@ func _make_silo(cx: float, cz: float) -> void:
 	# Main body — 9 m tall
 	_make_box(cx, cz, body_w, 9.0, body_w, mat, true)
 
-	# Dome cap — slightly wider flat ring at the top
-	_make_wall_box(cx, 9.35, cz, body_w + 0.40, 0.70, body_w + 0.40, mat)
+	# Dome cap — slightly wider flat ring at the top (visual only, above head height)
+	_make_wall_box(cx, 9.35, cz, body_w + 0.40, 0.70, body_w + 0.40, mat, false)
 
-	# Hatch ring just below the cap — darker band
+	# Hatch ring just below the cap — darker band (visual only)
 	_make_wall_box(cx, 8.65, cz, body_w + 0.08, 0.20, body_w + 0.08,
-		_mats.get("rooftop", mat))
+		_mats.get("rooftop", mat), false)
 
 	# Concrete footing ring at ground level
 	_make_wall_box(cx, 0.28, cz, body_w + 0.30, 0.55, body_w + 0.30, mat)
+
+
+# Market booth — a wooden counter under a brightly-coloured awning on posts.
+# Placed on ~45% of market tiles (deterministic), leaving open lanes to walk.
+# Visual only (no collision) so the plaza stays a free-flowing crowd space.
+const _AWNING_COLORS: Array = [
+	Color(0.80, 0.20, 0.18),   # red
+	Color(0.20, 0.55, 0.30),   # green
+	Color(0.85, 0.70, 0.15),   # yellow
+	Color(0.25, 0.45, 0.70),   # blue
+	Color(0.85, 0.85, 0.82),   # white
+]
+
+# Park prop — a tree on some tiles, a bench on a few, most tiles open green lawn.
+func _make_park_prop(tx: int, ty: int, cx: float, cz: float) -> void:
+	var hsh: int = absi((tx * 39916801) ^ (ty * 86028157))
+	var r: int = hsh % 100
+	if r < 22:
+		_make_trees(tx, ty, cx, cz)        # ~22% trees
+	elif r < 30:
+		# Bench — a seat slab on two legs plus a backrest.
+		var wood := _mats.get("crate", _mats["open"]) as StandardMaterial3D
+		var seat_y: float = 0.45
+		# Seat
+		var seat := MeshInstance3D.new()
+		var sbb  := BoxMesh.new()
+		sbb.size = Vector3(1.4, 0.10, 0.42)
+		sbb.material = wood
+		seat.mesh = sbb
+		seat.position = Vector3(cx, _terrain_y + seat_y, cz)
+		add_child(seat)
+		# Two legs
+		for sx in [-0.55, 0.55]:
+			var leg := MeshInstance3D.new()
+			var lbb := BoxMesh.new()
+			lbb.size = Vector3(0.10, seat_y, 0.36)
+			lbb.material = wood
+			leg.mesh = lbb
+			leg.position = Vector3(cx + sx, _terrain_y + seat_y * 0.5, cz)
+			add_child(leg)
+		# Backrest
+		var back := MeshInstance3D.new()
+		var bbb  := BoxMesh.new()
+		bbb.size = Vector3(1.4, 0.34, 0.08)
+		bbb.material = wood
+		back.mesh = bbb
+		back.position = Vector3(cx, _terrain_y + seat_y + 0.20, cz - 0.17)
+		add_child(back)
+	# else: open lawn (just the green ground mesh)
+
+
+func _make_market_booth(tx: int, ty: int, cx: float, cz: float) -> void:
+	var hsh: int = absi((tx * 73856093) ^ (ty * 19349663))
+	if hsh % 100 >= 45:
+		return   # open lane — no booth here
+	var wood := _mats.get("crate", _mats["open"]) as StandardMaterial3D
+	var bw: float = TS * 0.72
+	var counter_h: float = 0.85
+	var post_h: float = 2.0
+
+	# Counter
+	var cm := MeshInstance3D.new()
+	var cmb := BoxMesh.new()
+	cmb.size = Vector3(bw, counter_h, TS * 0.46)
+	cmb.material = wood
+	cm.mesh = cmb
+	cm.position = Vector3(cx, _terrain_y + counter_h * 0.5, cz)
+	add_child(cm)
+
+	# Four corner posts
+	var post_off_x: float = bw * 0.5
+	var post_off_z: float = TS * 0.30
+	for sx in [-1.0, 1.0]:
+		for sz in [-1.0, 1.0]:
+			var pm := MeshInstance3D.new()
+			var pmb := BoxMesh.new()
+			pmb.size = Vector3(0.08, post_h, 0.08)
+			pmb.material = wood
+			pm.mesh = pmb
+			pm.position = Vector3(cx + sx * post_off_x, _terrain_y + post_h * 0.5,
+				cz + sz * post_off_z)
+			add_child(pm)
+
+	# Bright awning canopy on top
+	var awn_mat := StandardMaterial3D.new()
+	awn_mat.albedo_color = _AWNING_COLORS[hsh % _AWNING_COLORS.size()]
+	awn_mat.roughness    = 0.85
+	var aw := MeshInstance3D.new()
+	var awb := BoxMesh.new()
+	awb.size = Vector3(bw + 0.30, 0.12, TS * 0.62)
+	awb.material = awn_mat
+	aw.mesh = awb
+	aw.position = Vector3(cx, _terrain_y + post_h + 0.06, cz)
+	aw.rotation.x = deg_to_rad(6.0)   # slight tilt for a market-stall look
+	add_child(aw)
 
 
 func _make_container(cx: float, cz: float, tx: int, ty: int) -> void:
@@ -785,9 +1041,29 @@ func _place_furniture(cx: float, cz: float, bw: float, bd: float, wt: float,
 			2:    _place_table( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
 			3:    _place_barrel(cx + rx, cz + rz)
 
-func _place_crate(fx: float, fz: float, rot: float) -> void:
-	var s    = 0.52
+# Furniture defaults to VISUAL-ONLY (solid=false): no collision body, no nav
+# source. Interior props line every building citywide, so colliding bodies here
+# meant thousands of static bodies (perf) AND a player/AI mismatch — the player
+# was blocked but AI walked through. When solid=true (e.g. command-centre cover)
+# the piece is both collidable and a nav_source so player and AI agree on it.
+func _place_crate(fx: float, fz: float, rot: float, solid: bool = false) -> void:
+	var s = 0.52
+	if _batch_active:
+		_batch_box(Transform3D(Basis.from_euler(Vector3(0, rot, 0)),
+			Vector3(fx, _terrain_y + s * 0.5, fz)), Vector3(s, s, s), _mats["crate"], solid)
+		return
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(s, s, s)
+	bm.material = _mats["crate"]
+	mi.mesh     = bm
+	if not solid:
+		mi.position   = Vector3(fx, _terrain_y + s * 0.5, fz)
+		mi.rotation.y = rot
+		add_child(mi)
+		return
 	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
 	body.position   = Vector3(fx, _terrain_y + s * 0.5, fz)
 	body.rotation.y = rot
 	var cs  = CollisionShape3D.new()
@@ -795,17 +1071,27 @@ func _place_crate(fx: float, fz: float, rot: float) -> void:
 	bsh.size = Vector3(s, s, s)
 	cs.shape = bsh
 	body.add_child(cs)
-	var mi = MeshInstance3D.new()
-	var bm = BoxMesh.new()
-	bm.size     = Vector3(s, s, s)
-	bm.material = _mats["crate"]
-	mi.mesh     = bm
 	body.add_child(mi)
 	add_child(body)
 
-func _place_table(fx: float, fz: float, rot: float) -> void:
+func _place_table(fx: float, fz: float, rot: float, solid: bool = false) -> void:
 	var tw = 0.9; var th = 0.72; var td = 0.5
+	if _batch_active:
+		_batch_box(Transform3D(Basis.from_euler(Vector3(0, rot, 0)),
+			Vector3(fx, _terrain_y + th * 0.5, fz)), Vector3(tw, th, td), _mats["furniture"], solid)
+		return
+	var mi = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size     = Vector3(tw, th, td)
+	bm.material = _mats["furniture"]
+	mi.mesh     = bm
+	if not solid:
+		mi.position   = Vector3(fx, _terrain_y + th * 0.5, fz)
+		mi.rotation.y = rot
+		add_child(mi)
+		return
 	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
 	body.position   = Vector3(fx, _terrain_y + th * 0.5, fz)
 	body.rotation.y = rot
 	var cs  = CollisionShape3D.new()
@@ -813,28 +1099,28 @@ func _place_table(fx: float, fz: float, rot: float) -> void:
 	bsh.size = Vector3(tw, th, td)
 	cs.shape = bsh
 	body.add_child(cs)
-	var mi = MeshInstance3D.new()
-	var bm = BoxMesh.new()
-	bm.size     = Vector3(tw, th, td)
-	bm.material = _mats["furniture"]
-	mi.mesh     = bm
 	body.add_child(mi)
 	add_child(body)
 
-func _place_barrel(fx: float, fz: float) -> void:
+func _place_barrel(fx: float, fz: float, solid: bool = false) -> void:
 	var r = 0.28; var bh = 0.72
+	var mi = MeshInstance3D.new()
+	var cm = CylinderMesh.new()
+	cm.top_radius = r; cm.bottom_radius = r; cm.height = bh
+	cm.material   = _mats["barrel"]
+	mi.mesh       = cm
+	if not solid:
+		mi.position = Vector3(fx, _terrain_y + bh * 0.5, fz)
+		add_child(mi)
+		return
 	var body = StaticBody3D.new()
+	body.add_to_group("nav_source")
 	body.position = Vector3(fx, _terrain_y + bh * 0.5, fz)
 	var cs  = CollisionShape3D.new()
 	var cap = CapsuleShape3D.new()
 	cap.radius = r; cap.height = bh
 	cs.shape = cap
 	body.add_child(cs)
-	var mi = MeshInstance3D.new()
-	var cm = CylinderMesh.new()
-	cm.top_radius = r; cm.bottom_radius = r; cm.height = bh
-	cm.material   = _mats["barrel"]
-	mi.mesh       = cm
 	body.add_child(mi)
 	add_child(body)
 
@@ -850,27 +1136,42 @@ func _make_trees(tx: int, ty: int, cx: float, cz: float) -> void:
 		var ox = rng.randf_range(-TS * 0.30, TS * 0.30)
 		var oz = rng.randf_range(-TS * 0.30, TS * 0.30)
 		var sc = rng.randf_range(0.75, 1.30)
+		# Uniform scale baked into the instance transform (base meshes are unit-sized).
+		var basis := Basis().scaled(Vector3(sc, sc, sc))
+		_tree_trunk_xf.append(Transform3D(basis,
+			Vector3(cx + ox, _terrain_y + 0.6 * sc, cz + oz)))
+		var fxf := Transform3D(basis, Vector3(cx + ox, _terrain_y + 1.80 * sc, cz + oz))
+		if rng.randf() < 0.5: _tree_foliage_l_xf.append(fxf)
+		else:                 _tree_foliage_d_xf.append(fxf)
 
-		# Trunk — slight taper, dark bark colour
-		var trunk = MeshInstance3D.new()
-		var tm    = CylinderMesh.new()
-		tm.top_radius    = 0.09 * sc
-		tm.bottom_radius = 0.13 * sc
-		tm.height        = 1.2  * sc
-		tm.material      = _mats["tree_trunk"]
-		trunk.mesh       = tm
-		trunk.position   = Vector3(cx + ox, _terrain_y + 0.6 * sc, cz + oz)
-		add_child(trunk)
+# Build the base trunk/foliage meshes once (unit scale) and flush all accumulated
+# tree transforms into MultiMeshInstance3D nodes — one draw call per mesh/material.
+func _flush_trees() -> void:
+	var trunk_mesh := CylinderMesh.new()
+	trunk_mesh.top_radius = 0.09; trunk_mesh.bottom_radius = 0.13; trunk_mesh.height = 1.2
+	trunk_mesh.material = _mats["tree_trunk"]
+	_emit_multimesh(trunk_mesh, _tree_trunk_xf)
 
-		# Foliage sphere — sits slightly into the top of the trunk
-		var foliage = MeshInstance3D.new()
-		var fm      = SphereMesh.new()
-		fm.radius   = 0.70 * sc
-		fm.height   = 1.40 * sc
-		fm.material = _mats["foliage_light"] if rng.randf() < 0.5 else _mats["foliage_dark"]
-		foliage.mesh     = fm
-		foliage.position = Vector3(cx + ox, _terrain_y + 1.80 * sc, cz + oz)
-		add_child(foliage)
+	var fol_l := SphereMesh.new()
+	fol_l.radius = 0.70; fol_l.height = 1.40; fol_l.material = _mats["foliage_light"]
+	_emit_multimesh(fol_l, _tree_foliage_l_xf)
+
+	var fol_d := SphereMesh.new()
+	fol_d.radius = 0.70; fol_d.height = 1.40; fol_d.material = _mats["foliage_dark"]
+	_emit_multimesh(fol_d, _tree_foliage_d_xf)
+
+func _emit_multimesh(mesh: Mesh, xforms: Array) -> void:
+	if xforms.is_empty():
+		return
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = mesh
+	mm.instance_count = xforms.size()
+	for i in range(xforms.size()):
+		mm.set_instance_transform(i, xforms[i])
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	add_child(mmi)
 
 # ---- Escape zone marker ------------------------------------------------------
 
@@ -878,8 +1179,8 @@ func _make_trees(tx: int, ty: int, cx: float, cz: float) -> void:
 # Lamp posts on a coarse grid over road tiles.  Lights start OFF and are toggled
 # on at night by DayNightCycle via set_lights_on().
 
-const LAMP_SPACING: int   = 7      # tiles between lamps along the grid
-const LAMP_CAP:     int   = 200    # hard cap (omni-light budget)
+const LAMP_SPACING: int   = 10     # tiles between lamps along the grid
+const LAMP_CAP:     int   = 90     # hard cap (omni-light budget)
 const LAMP_HEIGHT:  float = 4.2
 const LAMP_ENERGY:  float = 2.2
 const LAMP_RANGE:   float = 9.0
@@ -947,12 +1248,52 @@ func set_lights_on(on: bool) -> void:
 	if on == _lights_on:
 		return
 	_lights_on = on
+	# Emissive heads (cheap) glow whenever it's night; the expensive OmniLights
+	# are managed by _cull_lights() so only those near the player are active.
 	for l in _street_lights:
-		(l["light"] as OmniLight3D).light_energy = LAMP_ENERGY if on else 0.0
 		(l["mat"] as StandardMaterial3D).emission_energy_multiplier = 2.5 if on else 0.0
+	_cull_lights()
+
+
+const LIGHT_CULL_DIST: float = 55.0   # metres — only lamps this close stay lit
+
+# Keep only the OmniLights near the player switched on (omni lights are the
+# priciest render cost; 90 of them at night tanks FPS, ~12 near the player don't).
+func _cull_lights() -> void:
+	if _street_lights.is_empty() or GameWorld.player == null:
+		return
+	var px: float = GameWorld.player.x * TS
+	var pz: float = GameWorld.player.y * TS
+	var r2: float = LIGHT_CULL_DIST * LIGHT_CULL_DIST
+	for l in _street_lights:
+		var lt := l["light"] as OmniLight3D
+		var near: bool = _lights_on and \
+			(Vector2(lt.position.x - px, lt.position.z - pz).length_squared() < r2)
+		lt.light_energy = LAMP_ENERGY if near else 0.0
+
+
+const INTERIOR_LIGHT_CULL_DIST: float = 38.0   # metres — interior lamps this close stay lit
+
+# Only energise interior OmniLights near the player. Citywide there are hundreds
+# of them; real-time lights are the priciest render cost, so the far ones stay at
+# zero energy (their emissive look comes from materials, not the light itself).
+func _cull_interior_lights() -> void:
+	if _interior_lights.is_empty() or GameWorld.player == null:
+		return
+	var px: float = GameWorld.player.x * TS
+	var pz: float = GameWorld.player.y * TS
+	var r2: float = INTERIOR_LIGHT_CULL_DIST * INTERIOR_LIGHT_CULL_DIST
+	for l in _interior_lights:
+		var lt := l["light"] as OmniLight3D
+		var near: bool = Vector2(lt.position.x - px, lt.position.z - pz).length_squared() < r2
+		lt.light_energy = (l["energy"] as float) if near else 0.0
 
 
 func _make_escape_zone() -> void:
+	# Single-mission leftover: a fixed marker at tile (2,2). Meaningless in the
+	# region/campaign world (no fixed extraction corner), so skip it there.
+	if GameWorld.world_archetype == "region":
+		return
 	var mat = StandardMaterial3D.new()
 	mat.albedo_color = Color(0.15, 0.85, 0.20, 0.50)
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -1037,7 +1378,12 @@ func _make_command_building(tx: int, ty: int, w: int, h: int) -> void:
 	_place_interior_lights(cx, cz, bw, bd, wh - 0.50, 1.4, Color(0.85, 0.90, 1.0))
 	_place_interior_lights(cx, cz, bw, bd, floor2_y + 3.4 - 0.50, 1.2, Color(0.85, 0.90, 1.0))
 
-	# Objective item — visual and position depend on mission type
+	# Objective item — visual and position depend on mission type.
+	# In the region world EVERY large block routes through here; placing an item in
+	# each would scatter glowing objectives citywide and clobber intel_position. The
+	# region uses its own objective system, so skip per-building objective spawning.
+	if GameWorld.world_archetype == "region":
+		return
 	var intel_x = cx
 	var intel_z = cz - hd * 0.25
 	match GameWorld.mission_type:
@@ -1065,9 +1411,9 @@ func _place_command_furniture(cx: float, cz: float,
 		var rx = rng.randf_range(-iw * 0.5 + mg, iw * 0.5 - mg)
 		var rz = rng.randf_range(-id_ * 0.5 + mg, id_ * 0.5 - mg)
 		match rng.randi() % 3:
-			0: _place_crate( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
-			1: _place_table( cx + rx, cz + rz, rng.randf_range(0.0, TAU))
-			2: _place_barrel(cx + rx, cz + rz)
+			0: _place_crate( cx + rx, cz + rz, rng.randf_range(0.0, TAU), true)
+			1: _place_table( cx + rx, cz + rz, rng.randf_range(0.0, TAU), true)
+			2: _place_barrel(cx + rx, cz + rz, true)
 
 func _place_intel_item(px: float, pz: float) -> MeshInstance3D:
 	var mat = StandardMaterial3D.new()
@@ -1361,7 +1707,7 @@ func _make_prison(tx: int, ty: int, w: int, h: int) -> void:
 		var wz = cz + sign_z * (hd - wt * 0.5)
 		for bi in range(-1, 2):
 			var bx_pos = cx + bi * (bw * 0.22)
-			_make_wall_box(bx_pos, bar_y, wz, bar_w, bar_h, wt + 0.02, bar_mat)
+			_make_wall_box(bx_pos, bar_y, wz, bar_w, bar_h, wt + 0.02, bar_mat, false)
 
 	# Interior floor
 	var fi    = MeshInstance3D.new()
@@ -1495,6 +1841,7 @@ func _make_civic(tx: int, ty: int, w: int, h: int, kind: String) -> void:
 	var wh: float = 4.2
 	if kind == "town_hall": wh = 5.6   # civic landmark — taller
 	elif kind == "clinic":  wh = 3.6
+	elif kind == "bar":     wh = 3.4
 	var mat     := _mats[kind] as StandardMaterial3D
 	var roofmat := _mats.get(kind + "_roof", mat) as StandardMaterial3D
 
@@ -1546,6 +1893,21 @@ func _make_civic(tx: int, ty: int, w: int, h: int, kind: String) -> void:
 				cmi.mesh     = cbm
 				cmi.position = Vector3(cx, cross_y, cz)
 				add_child(cmi)
+		"bar":
+			# Glowing neon sign on the front (south) wall.
+			var sign_mat := StandardMaterial3D.new()
+			sign_mat.albedo_color     = _mats["bar_sign"].albedo_color
+			sign_mat.emission_enabled = true
+			sign_mat.emission         = _mats["bar_sign"].albedo_color
+			sign_mat.emission_energy_multiplier = 2.5
+			sign_mat.shading_mode     = BaseMaterial3D.SHADING_MODE_UNSHADED
+			var sgn = MeshInstance3D.new()
+			var sgm = BoxMesh.new()
+			sgm.size     = Vector3(1.6, 0.5, 0.12)
+			sgm.material = sign_mat
+			sgn.mesh     = sgm
+			sgn.position = Vector3(cx, wh * 0.7 + _terrain_y, cz + bd * 0.5)
+			add_child(sgn)
 
 	_place_interior_lights(cx, cz, bw, bd, wh - 0.5, 0.9, Color(0.9, 0.92, 1.0))
 
@@ -1592,16 +1954,19 @@ func _make_church(tx: int, ty: int, w: int, h: int) -> void:
 	var thw: float = tower_s * 0.5
 
 	# Tower walls (north wall of nave doubles as tower back).
-	_make_wall_box(tcx,        belfry_y * 0.5 + _terrain_y, tcz - thw, tower_s, belfry_y, wt, mat)  # north
-	_make_wall_box(tcx,        belfry_y * 0.5 + _terrain_y, tcz + thw, tower_s, belfry_y, wt, mat)  # south
-	_make_wall_box(tcx - thw,  belfry_y * 0.5 + _terrain_y, tcz, wt, belfry_y, tower_s, mat)        # west
-	_make_wall_box(tcx + thw,  belfry_y * 0.5 + _terrain_y, tcz, wt, belfry_y, tower_s, mat)        # east
+	# NOTE: y args are LOCAL (above the building pad); _make_wall_box / _make_slab_piece
+	# add _terrain_y themselves, so do NOT add it again here (that bug floated the whole
+	# tower off the nave on sloped sites).
+	_make_wall_box(tcx,        belfry_y * 0.5, tcz - thw, tower_s, belfry_y, wt, mat)  # north
+	_make_wall_box(tcx,        belfry_y * 0.5, tcz + thw, tower_s, belfry_y, wt, mat)  # south
+	_make_wall_box(tcx - thw,  belfry_y * 0.5, tcz, wt, belfry_y, tower_s, mat)        # west
+	_make_wall_box(tcx + thw,  belfry_y * 0.5, tcz, wt, belfry_y, tower_s, mat)        # east
 
 	# Belfry platform slab (walkable, nav source).
-	_make_slab_piece(tcx, tcz, tower_s, tower_s, belfry_y + _terrain_y + 0.12, 0.24, roofmat)
+	_make_slab_piece(tcx, tcz, tower_s, tower_s, belfry_y + 0.12, 0.24, roofmat)
 	# Low parapet around the belfry (waist height, open above = vantage).
 	var par_h: float = 0.9
-	var par_y: float = belfry_y + 0.24 + par_h * 0.5 + _terrain_y
+	var par_y: float = belfry_y + 0.24 + par_h * 0.5
 	_make_wall_box(tcx,       par_y, tcz - thw, tower_s, par_h, 0.16, mat)
 	_make_wall_box(tcx,       par_y, tcz + thw, tower_s, par_h, 0.16, mat)
 	_make_wall_box(tcx - thw, par_y, tcz, 0.16, par_h, tower_s, mat)
@@ -1726,10 +2091,11 @@ func _place_interior_lights(cx: float, cz: float, bw: float, bd: float,
 	for off in offsets:
 		var omni = OmniLight3D.new()
 		omni.light_color  = color
-		omni.light_energy = energy
+		omni.light_energy = 0.0   # starts off; _cull_interior_lights energises near ones
 		omni.omni_range   = maxf(bw, bd) * 0.70
 		omni.position     = Vector3(cx + off.x, light_y, cz + off.y)
 		add_child(omni)
+		_interior_lights.append({"light": omni, "energy": energy})
 
 # ---- Second story shell ------------------------------------------------------
 # Builds walls + floor slab + flat rooftop + parapet for a second floor.
@@ -1864,6 +2230,8 @@ func _build_materials() -> void:
 		"market":         Color(0.40, 0.30, 0.18),
 		"house_interior": Color(0.24, 0.22, 0.20),
 		"house_roof":     Color(0.30, 0.22, 0.16),
+		"commercial":     Color(0.50, 0.50, 0.54),   # pale concrete/glass mid-rise
+		"commercial_roof":Color(0.26, 0.27, 0.30),
 		"crate":          Color(0.55, 0.38, 0.18),
 		"barrel":         Color(0.22, 0.30, 0.18),
 		"furniture":      Color(0.48, 0.32, 0.18),
@@ -1911,6 +2279,11 @@ func _build_materials() -> void:
 		"cross_red":      Color(0.85, 0.15, 0.12),   # clinic cross
 		# Major road — darker, wider asphalt than minor roads
 		"avenue":         Color(0.20, 0.19, 0.18),
+		# Recreation
+		"park":           Color(0.22, 0.42, 0.16),   # mown green
+		"bar":            Color(0.30, 0.20, 0.22),   # dark plum brick
+		"bar_roof":       Color(0.18, 0.12, 0.14),
+		"bar_sign":       Color(1.0, 0.45, 0.15),    # warm neon glow
 	}
 	for key in palette:
 		var mat = StandardMaterial3D.new()

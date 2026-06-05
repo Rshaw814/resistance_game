@@ -5,6 +5,21 @@ extends Node
 # Preload (not the global class_name) so the freshly-added WorldGenConfig
 # resolves in headless mode before an editor import pass updates the cache.
 const WGConfig = preload("res://systems/WorldGenConfig.gd")
+# Same reason: preload the freshly-added StrategicSim so it resolves in headless
+# mode before an editor import pass registers its class_name global.
+const StrategicSimScript = preload("res://systems/StrategicSim.gd")
+# Same reason: preload FactionEconomy so it resolves in headless mode.
+const FactionEconomyScript = preload("res://systems/FactionEconomy.gd")
+# Same reason: preload the strategic ResistanceNetwork (org/safehouses/recruitment).
+const ResistanceNetworkScript = preload("res://systems/ResistanceNetwork.gd")
+# Same reason: preload WeaponAcquisition (loot / black market / armory raid).
+const WeaponAcquisitionScript = preload("res://systems/WeaponAcquisition.gd")
+# Same reason: preload OccupierStrategy (garrison allocation + targeted raids).
+const OccupierStrategyScript = preload("res://systems/OccupierStrategy.gd")
+# Same reason: preload ResistanceStrategy (op-selection AI).
+const ResistanceStrategyScript = preload("res://systems/ResistanceStrategy.gd")
+# Same reason: preload CampaignState (win/lose + occupier escalation).
+const CampaignStateScript = preload("res://systems/CampaignState.gd")
 
 var world: Array = []          # 2D Array[Array[Tile]]
 var patrols: Array = []        # Array[PatrolAgent]
@@ -12,6 +27,37 @@ var _alive_patrol_cache: int = 0   # maintained by record_kill/_spawn_reinforcem
 var resistance_cells: Array = [] # Array[ResistanceCellAgent]
 var operatives: Array = []     # Array[ResistanceOperativeAgent] — AI operatives not proxying GameWorld.player
 var player: PlayerState = null
+
+# When false, guards treat the main player as an ordinary civilian — merely
+# seeing them does NOT raise suspicion (the player must blend in).  The upcoming
+# suspicion model will flip this true when the player acts suspiciously (weapon
+# drawn, restricted zone, committing an act).  Guards still react to gunfire /
+# being attacked regardless.
+var player_is_suspect: bool = false
+
+# City centre of the region world (set by WorldGenRegion) — used to spawn the
+# player near the populated area instead of the rural corner.
+var city_center: Vector2i = Vector2i(-1, -1)
+
+
+# Pick a reachable road/open tile partway from the city centre toward the safe
+# corner (the suburbs) so the player spawns amid activity.  (-1,-1) if none.
+func _region_spawn() -> Vector2i:
+	var ps := Constants.PLAYER_START
+	var reach := _flood_reachable(ps)
+	# Target: ~40% of the way from the city centre out toward the safe corner.
+	var tx: int = int(lerpf(float(city_center.x), float(ps.x), 0.40))
+	var ty: int = int(lerpf(float(city_center.y), float(ps.y), 0.40))
+	# Nearest reachable passable tile to that target.
+	for r in range(0, 60):
+		for dy in range(-r, r + 1):
+			for dx in range(-r, r + 1):
+				if maxi(abs(dx), abs(dy)) != r:
+					continue
+				var n := Vector2i(tx + dx, ty + dy)
+				if reach.has(n):
+					return n
+	return Vector2i(-1, -1)
 var player_body_3d_y: float = 0.0   # set by Player3D each physics frame; used for floor LOS and guard nav
 var player_floor:     int   = 0     # floor index (0=ground, 1=first upper, …); derived from player_body_3d_y
 
@@ -56,6 +102,13 @@ func time_of_day() -> float:
 
 # Enemy command system — created/reset by generate(); ticked in advance_tick().
 var enemy_cmd: EnemyCommandSystem = null
+var strategic                     = null   # campaign substrate (StrategicSim; districts/heat/intel)
+var economy                       = null   # faction resource pools (FactionEconomy)
+var resistance_net                = null   # strategic resistance org (ResistanceNetwork)
+var arms                          = null   # weapon acquisition (WeaponAcquisition)
+var occupier_strategy             = null   # occupier strategic AI (OccupierStrategy)
+var resistance_strategy           = null   # resistance op-selection AI (ResistanceStrategy)
+var campaign                      = null   # win/lose + escalation (CampaignState)
 
 # Mission state
 var command_building_tile: Vector2i = Vector2i(-1, -1)
@@ -66,7 +119,7 @@ var mission_type:  String = "intel"       # "intel" | "assassination" | "sabotag
 var mission_type_override: String = ""    # when set, WorldGenSystem uses this instead of random
 ## Map archetype selects which world generator runs.
 ## "suburban" (default) → WorldGenSystem; "industrial" → WorldGenIndustrial.
-var world_archetype: String = "suburban"
+var world_archetype: String = "region"   # primary playable world (mixed biome city)
 ## Industrial sub-variant preset name (see WorldGenConfig.preset).
 ## "" → balanced industrial; "dense_port", "storage_depot", … select variants.
 var industrial_preset: String = ""
@@ -77,6 +130,10 @@ var bomb_timer:    int   = 0
 
 # Civilians (lightly-simulated non-combatants)
 var civilians: Array = []   # Array[CivilianAgent]
+var markets:   Array = []   # Array[Vector2i] — crowd-gathering plazas
+var parks:     Array = []   # Array[Vector2i] — green recreation (daytime)
+var bars:      Array = []   # Array[Vector2i] — nightlife spots
+var churches:  Array = []   # Array[Vector2i] — worship (periodic)
 var civilian_casualties: int   = 0
 var resistance_support:  float = 0.5   # 0–1 popular support for the resistance
 
@@ -205,6 +262,18 @@ func _build_street_index() -> void:
 			else: y += 1
 
 
+# One district over the whole map (used by single-biome archetypes; region
+# populates per-zone districts itself in WorldGenRegion).
+func _build_default_district() -> void:
+	districts = [{"id": 0, "type": "town", "centroid": Vector2i(width / 2, height / 2),
+		"name": ""}]
+	district_grid = []
+	for y in range(height):
+		var row: Array = []
+		for _x in range(width): row.append(0)
+		district_grid.append(row)
+
+
 func _is_street_tile(x: int, y: int) -> bool:
 	return _STREET_CLASS.has((world[y][x] as Tile).terrain)
 
@@ -225,10 +294,14 @@ func harm_civilian(civ, amount: int, faction: String) -> void:
 			resistance_support = minf(1.0, resistance_support + 0.03)
 			log_event("A civilian killed by the occupation — anger spreads (support %.0f%%)."
 				% (resistance_support * 100.0))
+			if strategic != null:
+				strategic.report_incident(Vector2i(civ.x, civ.y), "atrocity", "occupier", 0.30)
 		elif faction == "resistance":
 			resistance_support = maxf(0.0, resistance_support - 0.05)
 			log_event("A civilian died in resistance crossfire — support falls (%.0f%%)."
 				% (resistance_support * 100.0))
+			if strategic != null:
+				strategic.report_incident(Vector2i(civ.x, civ.y), "collateral", "resistance", 0.12)
 
 # Mission framework (OvertakeCommandCenter and future structured missions)
 var buildings:       Array               = []   # Array of building dicts from WorldGenSystem
@@ -274,6 +347,9 @@ var squad_cmd_cursor: Vector2i                = Vector2i(0, 0)
 var squad_cmd_op_idx: int                     = 0   # highlighted row for controller cycling
 
 signal world_generated
+signal generation_progress(frac: float, label: String)   # 0..1 + phase text for the loading bar
+signal strategic_turn(turn: int)                          # fired once per strategic turn
+signal campaign_over(result: String)                      # "liberated" | "crushed"
 signal tick_completed(tick: int, messages: Array)
 signal patrol_spotted_player(patrol: PatrolAgent)
 signal player_died
@@ -282,7 +358,11 @@ signal mission_complete(success: bool)
 signal prisoners_freed(count: int, spawn_pos: Vector2i)   # controller listens to spawn fighters
 
 func _ready() -> void:
-	generate()
+	# Defer two frames so the Main scene's loading overlay can paint before the
+	# (heavy, blocking) world generation begins — otherwise the screen is frozen.
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await generate()
 
 func register_operative(op: ResistanceOperativeAgent) -> void:
 	if not operatives.has(op):
@@ -332,6 +412,121 @@ func get_all_threats() -> Array:
 			threats.append(op.agent_state)
 	return threats
 
+# Lightweight reset between bulk episodes: resets all per-run tactical state
+# (patrols, civilians, player, mission, campaign systems) WITHOUT regenerating
+# the world grid, buildings, terrain, or street/district data. Every call to
+# generate() produces a full world; within a bulk session each additional
+# episode just calls this and respawns the operative on the same map.
+# This drops per-episode overhead from ~52 s to < 1 s in the region.
+func reset_tactical() -> void:
+	# NOTE: patrols and civilians are NOT cleared here — their objects are reused
+	# and reset in-place below. Clearing them would destroy the patrol routes and
+	# civilian social networks that took ~52s to generate.
+	_alive_patrol_cache = 0
+	resistance_cells.clear()
+	operatives.clear()
+	corpses.clear()
+	event_log.clear()
+	civilian_casualties = 0
+	resistance_support  = 0.5
+	floor_stairs.clear()
+	floor_heights        = [0.0]
+	player_floor         = 0
+	player_lean_dir      = 0
+	player_lean_corner_l = false
+	player_lean_corner_r = false
+	player_window_ahead  = false
+	sim_tick = 0
+	mission_state       = "searching"
+	mission_type        = "intel"
+	commander_id        = -1
+	commander_eliminated = false
+	bomb_planted        = false
+	bomb_timer          = 0
+	reinforcement_queue = 0
+	_reinforcement_timer = 0
+	command_building_tile        = Vector2i(-1, -1)
+	intel_position               = Vector3.ZERO
+	objective_world_tile         = Vector2i(-1, -1)
+	objective_access_tile        = Vector2i(-1, -1)
+	objective_interaction_radius = 4
+	mission_manager = null
+	readiness       = null
+	strategic       = null
+	economy         = null
+	resistance_net  = null
+	arms            = null
+	occupier_strategy    = null
+	resistance_strategy  = null
+	campaign             = null
+	player_is_suspect    = false
+
+	# Reset guards and civilians IN PLACE — no world rebuild, no re-pathing.
+	# Patrols return to their route start; civilians return home.
+	# The social network, support, personalities, patrol routes, site positions,
+	# and world geometry are preserved from the original generate().
+	# TrafficField prewarm is skipped (expensive; good enough from initial gen).
+	_alive_patrol_cache = 0
+	for p_obj in patrols:
+		var p := p_obj as PatrolAgent
+		p.reset_for_episode()
+		_alive_patrol_cache += 1   # all start alive after reset
+	for c_obj in civilians:
+		c_obj.reset_for_episode()
+
+	# Restore mission type from buildings (OccupationPlanner stamped it during generate).
+	mission_type = "overtake"   # region always runs overtake
+
+	# Re-derive objective tiles from the preserved buildings array.
+	for b_obj in buildings:
+		var b := b_obj as Dictionary
+		if String(b.get("type", "")) == "command_center":
+			var c: Vector2i = b.get("center", Vector2i(-1,-1))
+			var bh: int = int(b.get("bh", 1))
+			command_building_tile = Vector2i(c.x, c.y - bh / 2)
+			objective_world_tile  = c
+			objective_access_tile = b.get("access_tile", Vector2i(c.x, c.y + bh))
+			break
+
+	readiness = EnemyReadinessSystem.new()
+	mission_manager = OvertakeCommandCenter.create_mission(buildings)
+
+	_next_patrol_id = 0
+	for p_obj in patrols:
+		_next_patrol_id = maxi(_next_patrol_id, (p_obj as PatrolAgent).id + 1)
+
+	player = PlayerState.new()
+	player.x = Constants.PLAYER_START.x
+	player.y = Constants.PLAYER_START.y
+	player.is_suspect = player_is_suspect
+	if world_archetype == "region" and city_center.x >= 0:
+		var sp := _region_spawn()
+		if sp.x >= 0:
+			player.x = sp.x
+			player.y = sp.y
+
+	enemy_cmd = EnemyCommandSystem.new()
+	enemy_cmd.initialize(patrols, command_building_tile)
+
+	strategic = StrategicSimScript.new()
+	strategic.initialize(self)
+	economy = FactionEconomyScript.new()
+	economy.initialize(self)
+	resistance_net = ResistanceNetworkScript.new()
+	resistance_net.initialize(self)
+	arms = WeaponAcquisitionScript.new()
+	arms.initialize(self)
+	resistance_strategy = ResistanceStrategyScript.new()
+	resistance_strategy.initialize(self)
+	occupier_strategy = OccupierStrategyScript.new()
+	occupier_strategy.initialize(self)
+	campaign = CampaignStateScript.new()
+	campaign.initialize(self)
+
+	_update_player_knowledge()
+	world_generated.emit()
+
+
 func generate() -> void:
 	patrols.clear()
 	_alive_patrol_cache = 0
@@ -341,8 +536,17 @@ func generate() -> void:
 	event_log.clear()
 	buildings.clear()
 	civilians.clear()
+	markets.clear()
+	parks.clear()
+	bars.clear()
+	churches.clear()
+	city_center = Vector2i(-1, -1)
 	civilian_casualties = 0
 	resistance_support  = 0.5
+	streets.clear()
+	districts.clear()
+	street_grid   = []
+	district_grid = []
 	floor_stairs.clear()
 	floor_heights        = [0.0]
 	player_floor         = 0
@@ -366,6 +570,13 @@ func generate() -> void:
 	objective_interaction_radius = 4
 	mission_manager = null
 	readiness       = null
+	strategic       = null
+	economy         = null
+	resistance_net  = null
+	arms            = null
+	occupier_strategy = null
+	resistance_strategy = null
+	campaign        = null
 
 	# Select world generator by archetype.  Each generator fills patrols,
 	# resistance_cells, and buildings in place and returns the tile grid.
@@ -374,6 +585,15 @@ func generate() -> void:
 		width  = 192
 		height = 192
 
+	# Sync Constants.GRID_W/H to the actual world size so all nav/belief/danger
+	# systems (operative A*, guard belief_map, DangerMapSystem, etc.) use the right
+	# bounds. This was the root cause of "no path" in the 192×192 region — the AI
+	# rejected every tile beyond x/y 47 (the old 48-map constant).
+	Constants.GRID_W = width
+	Constants.GRID_H = height
+
+	generation_progress.emit(0.05, "Generating terrain & layout…")
+	await get_tree().process_frame
 	match world_archetype:
 		"industrial":
 			world = WorldGenIndustrial.generate(width, height, patrols, resistance_cells,
@@ -398,13 +618,29 @@ func generate() -> void:
 
 	# Occupation layer: score + stamp strategic sites, place guards, populate buildings[].
 	# Connectivity gate — objective sites must be reachable from the player start.
+	generation_progress.emit(0.45, "Placing occupation forces…")
+	await get_tree().process_frame
 	var reach := _flood_reachable(Constants.PLAYER_START)
 	OccupationPlanner.place(world, patrols, buildings, world_archetype, width, height, reach)
 
 	# Populate a light civilian presence (homes + nearby workplaces).  Recompute
 	# reachability first — occupation just stamped new objective buildings.
+	generation_progress.emit(0.62, "Populating civilians…")
+	await get_tree().process_frame
 	reach = _flood_reachable(Constants.PLAYER_START)
 	CivilianSystem.populate(world, civilians, width, height, reach)
+
+	# Traffic-normalcy field — pre-warm from civilian routines so "blend in"
+	# works from the first frame.
+	TrafficField.reset(width, height)
+	TrafficField.prewarm(world, civilians, 1)
+
+	# Street + address indexing (names empty for now).
+	generation_progress.emit(0.82, "Indexing streets & districts…")
+	await get_tree().process_frame
+	_build_street_index()
+	if district_grid.is_empty():
+		_build_default_district()   # region populates districts itself; others get one
 
 	# Validate the generated world — log any reachability problems.
 	_validate_world()
@@ -426,18 +662,87 @@ func generate() -> void:
 	player = PlayerState.new()
 	player.x = Constants.PLAYER_START.x
 	player.y = Constants.PLAYER_START.y
+	# Blend-in is now a per-actor property (no privileged main character); seed the
+	# player's from the legacy global so existing callers still work.
+	player.is_suspect = player_is_suspect
+	# In the region, drop the player into a populated suburb (near the action)
+	# rather than the empty rural corner.
+	if world_archetype == "region" and city_center.x >= 0:
+		var sp := _region_spawn()
+		if sp.x >= 0:
+			player.x = sp.x
+			player.y = sp.y
 
 	# Initialise the enemy command system with all generated patrols and the
 	# priority objective position (the command building tile).
 	enemy_cmd = EnemyCommandSystem.new()
 	enemy_cmd.initialize(patrols, command_building_tile)
 
+	# Strategic substrate — per-district support/heat/control/intel layers that the
+	# campaign AIs (later slices) read and write.
+	strategic = StrategicSimScript.new()
+	strategic.initialize(self)
+
+	# Faction resource pools — income/upkeep resolved each strategic turn.
+	economy = FactionEconomyScript.new()
+	economy.initialize(self)
+
+	# Strategic resistance organization — safehouses, cells, recruitment growth.
+	resistance_net = ResistanceNetworkScript.new()
+	resistance_net.initialize(self)
+
+	# Weapon acquisition — looting, black market, armory raids.
+	arms = WeaponAcquisitionScript.new()
+	arms.initialize(self)
+
+	# Resistance op-selection AI — chooses active operations each strategic turn.
+	resistance_strategy = ResistanceStrategyScript.new()
+	resistance_strategy.initialize(self)
+
+	# Occupier strategic AI — garrison allocation + targeted safehouse raids.
+	occupier_strategy = OccupierStrategyScript.new()
+	occupier_strategy.initialize(self)
+
+	# Campaign state — measures the war, drives escalation, decides win/lose.
+	campaign = CampaignStateScript.new()
+	campaign.initialize(self)
+
 	# Initial knowledge update around player start
 	_update_player_knowledge()
 
+	# This is the last and heaviest blocking step: World3D listens to
+	# world_generated and builds all 3D geometry + bakes the navmesh. Paint the
+	# label first so the user sees it before the freeze.
+	generation_progress.emit(0.94, "Building world geometry…")
+	await get_tree().process_frame
 	world_generated.emit()
+	generation_progress.emit(1.0, "Ready")
 
 # Called by SimulationRunner every tick
+# Runs ONE full strategic turn: substrate recompute → faction income/upkeep →
+# resistance growth → resistance op-AI → occupier AI. Called on the strategic-turn
+# boundary from advance_tick(), and on demand from the strategic overlay's
+# debug "step turn" control. Returns the turn's log messages.
+func run_strategic_turn() -> Array:
+	var msgs: Array = []
+	if strategic == null:
+		return msgs
+	msgs.append_array(strategic._strategic_turn())
+	if economy != null:
+		msgs.append_array(economy.resolve_turn())
+	if resistance_net != null:
+		msgs.append_array(resistance_net.on_strategic_turn())
+	if resistance_strategy != null:
+		msgs.append_array(resistance_strategy.on_strategic_turn())
+	if occupier_strategy != null:
+		msgs.append_array(occupier_strategy.on_strategic_turn())
+	# Campaign measurement / escalation / win-lose runs last, with the turn settled.
+	if campaign != null:
+		msgs.append_array(campaign.on_strategic_turn())
+	strategic_turn.emit(strategic.turn)
+	return msgs
+
+
 func advance_tick() -> void:
 	sim_tick += 1
 	var messages: Array = []
@@ -527,6 +832,11 @@ func advance_tick() -> void:
 	if enemy_cmd != null:
 		var cmd_msgs = enemy_cmd.update_tick(patrols, world, sim_tick)
 		messages.append_array(cmd_msgs)
+
+	# 4b. Strategic substrate — advances only on the strategic-turn boundary.
+	if strategic != null and sim_tick > 0 \
+			and sim_tick % strategic.STRATEGIC_PERIOD == 0:
+		messages.append_array(run_strategic_turn())
 
 	# 5. Resistance cell orders
 	var cell_msgs = CommandSystem.execute_all(world, resistance_cells, patrols, player, sim_tick)
@@ -647,9 +957,38 @@ func alive_patrol_count() -> int:
 	return _alive_patrol_cache
 
 
+# Quietly remove up to n alive guards from the map (no loot, no incident) — used
+# when the occupation can no longer pay its garrison and troops withdraw. Prefers
+# roving street guards over site defenders.
+func disband_guards(n: int) -> int:
+	var removed: int = 0
+	# Two passes: street/reserve first, then anyone.
+	for prefer in [true, false]:
+		for p_obj in patrols:
+			if removed >= n:
+				break
+			var p := p_obj as PatrolAgent
+			if not p.is_alive():
+				continue
+			if prefer and p.strategic_role == "":
+				continue
+			p.hp = 0
+			_alive_patrol_cache = maxi(0, _alive_patrol_cache - 1)
+			corpses.append({"x": p.x, "y": p.y})
+			removed += 1
+	return removed
+
+
 func record_kill(patrol: PatrolAgent) -> void:
 	_alive_patrol_cache = maxi(0, _alive_patrol_cache - 1)
 	corpses.append({"x": patrol.x, "y": patrol.y})
+	# Strategic substrate: a downed guard is overt resistance activity — it stokes
+	# unrest and, if other guards are around to report it, feeds occupier intel.
+	if strategic != null:
+		strategic.report_incident(Vector2i(patrol.x, patrol.y), "guard_killed", "resistance", 0.22)
+	# Strip the body for weapons — flows into the nearest safehouse stash.
+	if arms != null:
+		arms.loot_guard(patrol)
 	if patrol.guard_group == "building":
 		# Only queue reinforcements if the barracks hasn't been destroyed.
 		if mission_manager == null or not mission_manager.reinforcement_disabled:

@@ -37,6 +37,7 @@ WorldGenRegion="*res://systems/WorldGenRegion.gd"
 TerrainPass="*res://systems/TerrainPass.gd"
 OccupationPlanner="*res://systems/OccupationPlanner.gd"
 CivilianSystem="*res://systems/CivilianSystem.gd"
+TrafficField="*res://systems/TrafficField.gd"
 
 [display]
 
